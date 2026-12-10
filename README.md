@@ -53,7 +53,7 @@ Apply、选择节点、切换模式、读取配置分页和测速会带上界面
 | `core/crates/malachi-core` | 配置、路由、DNS、出站和系统代理 |
 | `core/crates/malachi-testkit` | 独立协议对端和 FFI 验收 |
 
-界面在 macOS 26 及以上使用系统的玻璃效果：侧栏和工具栏交给系统，内容卡片和主按钮用 `glassEffect`、`.glass` 和 `.glassProminent`。更早的系统用材质背景。
+侧栏和工具栏用系统自带的玻璃。内容区是不透明的窗口底和分组卡片，避免整页透出桌面。
 
 ## 故意不做的
 

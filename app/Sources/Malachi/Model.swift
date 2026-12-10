@@ -226,6 +226,7 @@ final class AppModel: ObservableObject {
     @Published var lanChoice: LanChoice = .inherit
 
     let bridge = MalachiBridge()
+    var present: ((AppPage) -> Void)?
     private let supportURL: URL
     private var generation: UInt64 = 0
     private var revision: UInt64 = 0
@@ -269,6 +270,7 @@ final class AppModel: ObservableObject {
             }
         }
         AppDelegate.bridge = bridge
+        AppDelegate.status.attach(self)
         bridge.open(dataDirectory: base.path)
     }
 
@@ -379,6 +381,28 @@ final class AppModel: ObservableObject {
             ifGeneration: seenGeneration,
             kind: .apply(name: profileName, text: activeYAML, startAfter: false)
         )
+    }
+
+    func setAllowLan(_ enabled: Bool) {
+        guard hasConfig, !activeYAML.isEmpty else {
+            banner = "请先导入配置"
+            return
+        }
+        lanChoice = enabled ? .on : .off
+        busy = true
+        bridge.submit(
+            .apply(
+                yaml: activeYAML,
+                name: profileName,
+                listen: ListenPatch(http: nil, socks: nil, mixed: nil, allowLan: enabled)
+            ),
+            ifGeneration: seenGeneration,
+            kind: .apply(name: profileName, text: activeYAML, startAfter: false)
+        )
+    }
+
+    func configDirectory() -> URL {
+        profilesURL()
     }
 
     func loadMoreConnections() {

@@ -454,6 +454,10 @@ struct ProfilesView: View {
                 HStack {
                     Button("导入文件…") { model.showImporter = true }
                         .malachiGlassButton()
+                    Button("打开配置文件夹") {
+                        NSWorkspace.shared.open(model.configDirectory())
+                    }
+                    .malachiGlassButton()
                     Button("直连示例") { model.useBundled(resource: "config", ext: "yaml", name: "示例配置.yaml") }
                         .malachiGlassButton()
                     Button("Surge 示例") { model.useBundled(resource: "config.surge", ext: "conf", name: "Surge 示例.conf") }
@@ -640,57 +644,3 @@ struct SettingsView: View {
     }
 }
 
-struct MenuBarView: View {
-    @EnvironmentObject private var model: AppModel
-    @Environment(\.openWindow) private var openWindow
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Circle()
-                    .fill(model.running ? Color.green : Color.secondary)
-                    .frame(width: 8, height: 8)
-                Text(model.running ? "运行中" : model.busy ? "正在应用" : "未启动")
-                    .font(.headline)
-                Spacer()
-            }
-            HStack {
-                Text("↓ \(formatRate(model.traffic.downloadSpeed))")
-                Text("↑ \(formatRate(model.traffic.uploadSpeed))")
-            }
-            .font(.body.monospacedDigit())
-            Picker("模式", selection: Binding(get: { model.mode }, set: { model.setMode($0) })) {
-                ForEach(OutboundMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            Toggle("系统代理", isOn: Binding(
-                get: { model.systemProxy.enabled },
-                set: { model.setSystemProxy($0) }
-            ))
-            .disabled(!model.systemProxySupported || (!model.running && !model.systemProxy.enabled))
-            if model.systemProxy == .restorePending {
-                Button("恢复系统代理") { model.setSystemProxy(false) }
-                    .malachiGlassButton()
-            }
-            HStack {
-                Button(model.running ? "停止" : "启动") { model.toggleRunning() }
-                    .malachiProminent()
-                    .disabled(model.busy || (!model.hasConfig && !model.running))
-                Button("打开主窗口") {
-                    openWindow(id: "main")
-                    NSApp.activate()
-                }
-                .malachiGlassButton()
-                Spacer()
-                Button("退出") { NSApp.terminate(nil) }
-                    .malachiGlassButton()
-            }
-        }
-        .malachiCard(interactive: true)
-        .padding(10)
-        .frame(width: 340)
-    }
-}
