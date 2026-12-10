@@ -1,0 +1,38 @@
+[package]
+name = "malachi-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Malachi proxy kernel"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokio-rustls = "0.26"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+serde_json = "1"
+aes = "0.8"
+aes-gcm = "0.10"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+blake3 = "1"
+hex = "0.4"
+base64 = "0.22"
+rand = "0.8"
+parking_lot = "0.12"
+arc-swap = "1"
+async-recursion = "1"
+ipnet = "2"
+regex = "1"
+url = "2"
+uuid = { version = "1", features = ["std"] }
+
+[dev-dependencies]
+rcgen = "0.13"

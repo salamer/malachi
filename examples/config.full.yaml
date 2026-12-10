@@ -1,0 +1,146 @@
+# 展示本期支持的节点、策略组和规则。
+# 这些节点指向本机占位端口，导入后可以通过校验，真正转发前请换成你的服务器。
+# VMess、REALITY、Hysteria、TUIC、WireGuard、GeoIP、GeoSite、TUN 会在加载时直接报错。
+
+mixed-port: 7890
+socks-port: 7891
+port: 7892
+allow-lan: false
+bind-address: 127.0.0.1
+mode: rule
+log-level: info
+ipv6: false
+
+authentication:
+  - "user:pass"
+
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "+.lan"
+    - localhost
+  nameserver:
+    - tls://1.1.1.1:853
+    - https://dns.google/dns-query
+  fallback:
+    - 8.8.8.8
+  default-nameserver:
+    - 1.1.1.1
+
+proxies:
+  - name: ss
+    type: ss
+    server: 127.0.0.1
+    port: 8388
+    cipher: aes-256-gcm
+    password: password
+    udp: true
+
+  - name: ss2022
+    type: ss
+    server: 127.0.0.1
+    port: 8389
+    cipher: 2022-blake3-aes-128-gcm
+    password: AAAAAAAAAAAAAAAAAAAAAA==
+    udp: true
+
+  - name: trojan
+    type: trojan
+    server: 127.0.0.1
+    port: 443
+    password: password
+    sni: example.com
+    skip-cert-verify: true
+    udp: true
+
+  - name: vless
+    type: vless
+    server: 127.0.0.1
+    port: 8443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    servername: example.com
+    skip-cert-verify: true
+    udp: true
+    network: tcp
+
+  - name: anytls
+    type: anytls
+    server: 127.0.0.1
+    port: 4430
+    password: password
+    sni: example.com
+    skip-cert-verify: true
+    udp: true
+    idle-session-check-interval: 30
+    idle-session-timeout: 30
+    min-idle-session: 0
+
+  - name: upstream-http
+    type: http
+    server: 127.0.0.1
+    port: 8080
+    username: user
+    password: pass
+
+  - name: upstream-socks
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+    username: user
+    password: pass
+    udp: true
+
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - ss
+      - ss2022
+      - trojan
+      - vless
+      - anytls
+      - upstream-http
+      - upstream-socks
+      - DIRECT
+
+  - name: AUTO
+    type: url-test
+    proxies:
+      - ss
+      - trojan
+      - vless
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+    lazy: true
+
+  - name: FALLBACK
+    type: fallback
+    proxies:
+      - ss
+      - trojan
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+
+  - name: BALANCE
+    type: load-balance
+    proxies:
+      - ss
+      - trojan
+    strategy: round-robin
+    url: http://www.gstatic.com/generate_204
+
+rules:
+  - DOMAIN,example.com,PROXY
+  - DOMAIN-SUFFIX,google.com,AUTO
+  - DOMAIN-KEYWORD,github,PROXY
+  - DOMAIN-WILDCARD,*.cloudflare.com,PROXY
+  - DST-PORT,53,DIRECT
+  - NETWORK,udp,FALLBACK
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - SRC-IP-CIDR,127.0.0.0/8,PROXY
+  - MATCH,PROXY

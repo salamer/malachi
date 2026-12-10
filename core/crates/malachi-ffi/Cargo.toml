@@ -1,0 +1,22 @@
+[package]
+name = "malachi-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "C ABI for the Malachi kernel"
+
+[lib]
+name = "malachi_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+malachi-core = { path = "../malachi-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time"] }
+prost = "0.13"
+libc = "0.2"
+parking_lot = "0.12"
+bytes = "1"
+
+[build-dependencies]
+prost-build = "0.13"

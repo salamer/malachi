@@ -1,0 +1,203 @@
+syntax = "proto3";
+
+package malachi.v1;
+
+// Swift submits ClientMessage and returns immediately.
+// Rust later emits ServerMessage with the same request_id.
+// request_id 0 is reserved for unsolicited events.
+
+message ClientMessage {
+  uint64 request_id = 1;
+  oneof body {
+    ValidateRequest validate = 10;
+    ApplyRequest apply = 11;
+    Empty start = 12;
+    Empty stop = 13;
+    SetModeRequest set_mode = 14;
+    SelectRequest select = 15;
+    TestDelayRequest test_delay = 16;
+    CloseConnectionRequest close_connection = 17;
+    SetSystemProxyRequest set_system_proxy = 18;
+    Empty get_snapshot = 19;
+    FetchSubscriptionRequest fetch_subscription = 20;
+    SetLogLevelRequest set_log_level = 21;
+  }
+}
+
+message Empty {}
+
+message ValidateRequest {
+  string yaml = 1;
+}
+
+message ApplyRequest {
+  string yaml = 1;
+  string profile_name = 2;
+  bool has_listen = 3;
+  ListenOverride listen = 4;
+}
+
+message ListenOverride {
+  bool set_http = 1;
+  uint32 http_port = 2;
+  bool set_socks = 3;
+  uint32 socks_port = 4;
+  bool set_mixed = 5;
+  uint32 mixed_port = 6;
+  bool set_allow_lan = 7;
+  bool allow_lan = 8;
+}
+
+message SetModeRequest {
+  string mode = 1;
+}
+
+message SelectRequest {
+  string group = 1;
+  string proxy = 2;
+}
+
+message TestDelayRequest {
+  string name = 1;
+  string url = 2;
+  uint32 timeout_ms = 3;
+}
+
+message CloseConnectionRequest {
+  uint64 id = 1;
+}
+
+message SetSystemProxyRequest {
+  bool enabled = 1;
+}
+
+message FetchSubscriptionRequest {
+  string url = 1;
+  string user_agent = 2;
+}
+
+message SetLogLevelRequest {
+  string level = 1;
+}
+
+message ServerMessage {
+  uint64 request_id = 1;
+  oneof body {
+    CommandResult result = 2;
+    Snapshot snapshot = 3;
+    Event event = 4;
+    SubscriptionResult subscription = 5;
+  }
+}
+
+message CommandResult {
+  bool ok = 1;
+  string message = 2;
+  Snapshot snapshot = 3;
+  repeated DelaySample delays = 4;
+}
+
+message SubscriptionResult {
+  bool ok = 1;
+  string message = 2;
+  string yaml = 3;
+}
+
+message Snapshot {
+  bool running = 1;
+  string mode = 2;
+  string profile_name = 3;
+  bool system_proxy = 4;
+  Traffic traffic = 5;
+  repeated ProxyView proxies = 6;
+  repeated GroupView groups = 7;
+  repeated RuleView rules = 8;
+  repeated ConnectionView connections = 9;
+  repeated LogView logs = 10;
+  ListenView listen = 11;
+  bool has_config = 12;
+  repeated string warnings = 13;
+  string version = 14;
+}
+
+message Traffic {
+  uint64 upload_total = 1;
+  uint64 download_total = 2;
+  uint64 upload_speed = 3;
+  uint64 download_speed = 4;
+}
+
+message ProxyView {
+  string name = 1;
+  string kind = 2;
+  string server = 3;
+  uint32 port = 4;
+  uint32 delay_ms = 5;
+  bool has_delay = 6;
+  string error = 7;
+  bool udp = 8;
+}
+
+message GroupView {
+  string name = 1;
+  string kind = 2;
+  string now = 3;
+  repeated string proxies = 4;
+}
+
+message RuleView {
+  string type = 1;
+  string payload = 2;
+  string target = 3;
+  string text = 4;
+}
+
+message ConnectionView {
+  uint64 id = 1;
+  string network = 2;
+  string source = 3;
+  string destination = 4;
+  string host = 5;
+  string rule = 6;
+  string proxy = 7;
+  string chain = 8;
+  uint64 upload = 9;
+  uint64 download = 10;
+  int64 start_unix_ms = 11;
+  int64 end_unix_ms = 12;
+  bool active = 13;
+}
+
+message LogView {
+  uint64 id = 1;
+  int64 unix_ms = 2;
+  string level = 3;
+  string message = 4;
+}
+
+message ListenView {
+  uint32 http_port = 1;
+  uint32 socks_port = 2;
+  uint32 mixed_port = 3;
+  bool allow_lan = 4;
+  string bind = 5;
+  bool dns_enabled = 6;
+  string dns_listen = 7;
+}
+
+message DelaySample {
+  string name = 1;
+  uint32 delay_ms = 2;
+  bool ok = 3;
+  string error = 4;
+}
+
+message Event {
+  oneof body {
+    Traffic traffic = 1;
+    ConnectionView connection = 2;
+    LogView log = 3;
+    DelaySample proxy_delay = 4;
+    Snapshot snapshot = 5;
+  }
+}
