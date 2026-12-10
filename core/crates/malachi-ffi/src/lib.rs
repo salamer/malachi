@@ -1,386 +1,313 @@
-use std::ffi::CStr;
-use std::os::raw::{c_char, c_int};
+use std::os::fd::IntoRawFd;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use malachi_core::snapshot::CoreEvent;
-use malachi_core::{Engine, Snapshot};
+use malachi_core::Engine;
 use parking_lot::Mutex;
 use prost::Message;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+mod commands;
+mod mailbox;
+mod wire;
 
 pub mod pb {
-    include!(concat!(env!("OUT_DIR"), "/malachi.v1.rs"));
+    include!(concat!(env!("OUT_DIR"), "/malachi.v2.rs"));
 }
 
-struct State {
+const ABI_VERSION: u32 = 2;
+const PB_MAX_BYTES: usize = malachi_core::config::MAX_PROFILE_BYTES + 512 * 1024;
+const MAX_PENDING: usize = 16;
+const MAX_BATCH: usize = 64;
+const MAX_PAGE: usize = 64;
+
+#[repr(i32)]
+#[derive(Clone, Copy, Debug)]
+enum Status {
+    Ok = 0,
+    Batch = 1,
+    BadHandle = -1,
+    BadArgument = -2,
+    Busy = -3,
+    BadVersion = -4,
+    Io = -5,
+    Internal = -6,
+    RestorePending = -7,
+    BadRequestId = -8,
+    TooLarge = -9,
+}
+
+struct Command {
+    request: pb::ClientMessage,
+    input: usize,
+    output: usize,
+}
+
+struct Session {
+    id: u64,
+    commands: mpsc::Sender<Command>,
+    mailbox: Arc<mailbox::Mailbox>,
+    cancel: CancellationToken,
+    executor: Mutex<Option<Executor>>,
+}
+
+struct Executor {
     runtime: tokio::runtime::Runtime,
-    engine: std::sync::Arc<Engine>,
-    queue: Mutex<std::collections::VecDeque<Vec<u8>>>,
-    read_fd: std::os::unix::io::RawFd,
-    write_fd: std::os::unix::io::RawFd,
+    engine: Arc<Engine>,
+    worker: tokio::task::JoinHandle<()>,
+    events: tokio::task::JoinHandle<()>,
 }
 
-static STATE: OnceLock<State> = OnceLock::new();
-
-fn state() -> Option<&'static State> {
-    STATE.get()
+enum Slot {
+    Empty,
+    Transition,
+    Open(Arc<Session>),
 }
 
-fn push(bytes: Vec<u8>) {
-    let Some(state) = state() else { return };
-    state.queue.lock().push_back(bytes);
-    let _ = unsafe { libc::write(state.write_fd, [1u8].as_ptr().cast(), 1) };
-}
+static OPEN: Mutex<Slot> = Mutex::new(Slot::Empty);
+static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
-/// Starts the in-process runtime. `data_dir` may be null; the default is
-/// ~/Library/Application Support/Malachi. Safe to call once.
-#[no_mangle]
-pub extern "C" fn malachi_init(data_dir: *const c_char) -> c_int {
-    if STATE.get().is_some() {
-        return 0;
-    }
-    let path = if data_dir.is_null() {
-        default_dir()
-    } else {
-        let text = unsafe { CStr::from_ptr(data_dir) }.to_string_lossy();
-        if text.is_empty() {
-            default_dir()
-        } else {
-            PathBuf::from(text.as_ref())
+struct Transition(bool);
+
+impl Drop for Transition {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
         }
-    };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(_) => return -1,
-    };
-    let engine = runtime.block_on(async { Engine::new(path) });
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return -1;
+        let mut current = OPEN.lock();
+        if matches!(*current, Slot::Transition) {
+            *current = Slot::Empty;
+        }
     }
-    unsafe {
-        libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK);
+}
+
+fn session(id: u64) -> Option<Arc<Session>> {
+    match &*OPEN.lock() {
+        Slot::Open(session) if session.id == id => Some(session.clone()),
+        _ => None,
     }
-    if STATE
-        .set(State {
+}
+
+fn boundary(f: impl FnOnce() -> Status) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(Status::Internal) as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn malachi_abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// # Safety
+/// The handle and wakeup_fd parameters must be writable, aligned, non-overlapping outputs.
+/// When len is nonzero, data_dir must reference that many readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn malachi_open(
+    data_dir: *const u8,
+    len: usize,
+    handle: *mut u64,
+    wakeup_fd: *mut i32,
+) -> i32 {
+    boundary(|| {
+        if handle.is_null() || wakeup_fd.is_null() {
+            return Status::BadArgument;
+        }
+        unsafe {
+            handle.write(0);
+            wakeup_fd.write(-1);
+        }
+        let path = if len == 0 {
+            let Some(home) = std::env::var_os("HOME") else {
+                return Status::BadArgument;
+            };
+            PathBuf::from(home).join("Library/Application Support/Malachi")
+        } else {
+            if len > 4096 || data_dir.is_null() {
+                return Status::BadArgument;
+            }
+            let Ok(text) =
+                std::str::from_utf8(unsafe { std::slice::from_raw_parts(data_dir, len) })
+            else {
+                return Status::BadArgument;
+            };
+            if text.contains('\0') {
+                return Status::BadArgument;
+            }
+            let path = PathBuf::from(text);
+            if !path.is_absolute() {
+                return Status::BadArgument;
+            }
+            path
+        };
+        {
+            let mut open = OPEN.lock();
+            if !matches!(*open, Slot::Empty) {
+                return Status::Busy;
+            }
+            *open = Slot::Transition;
+        }
+        let mut transition = Transition(true);
+        let Ok((mailbox, fd)) = mailbox::Mailbox::new() else {
+            return Status::Io;
+        };
+        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8)))
+            .max_blocking_threads(16)
+            .thread_name("malachi")
+            .build()
+        else {
+            return Status::Io;
+        };
+        let engine = runtime.block_on(Engine::new(path));
+        let cancel = CancellationToken::new();
+        let (commands, rx) = mpsc::channel(MAX_PENDING);
+        let mailbox = Arc::new(mailbox);
+        let events = runtime.spawn(wire::events(
+            engine.subscribe(),
+            mailbox.clone(),
+            cancel.clone(),
+        ));
+        let worker = runtime.spawn(commands::run(
+            rx,
+            engine.clone(),
+            mailbox.clone(),
+            cancel.clone(),
+        ));
+        let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let executor = Executor {
             runtime,
             engine,
-            queue: Mutex::new(std::collections::VecDeque::new()),
-            read_fd: fds[0],
-            write_fd: fds[1],
-        })
-        .is_err()
-    {
-        return -1;
+            worker,
+            events,
+        };
+        let session = Arc::new(Session {
+            id,
+            commands,
+            mailbox,
+            cancel,
+            executor: Mutex::new(Some(executor)),
+        });
+        transition.0 = false;
+        *OPEN.lock() = Slot::Open(session);
+        unsafe {
+            handle.write(id);
+            wakeup_fd.write(fd.into_raw_fd());
+        }
+        Status::Ok
+    })
+}
+
+/// # Safety
+/// The bytes pointer must reference len readable bytes for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn malachi_submit(handle: u64, bytes: *const u8, len: usize) -> i32 {
+    boundary(|| {
+        let Some(session) = session(handle) else {
+            return Status::BadHandle;
+        };
+        if len > PB_MAX_BYTES {
+            return Status::TooLarge;
+        }
+        if bytes.is_null() || len == 0 {
+            return Status::BadArgument;
+        }
+        let Ok(request) =
+            pb::ClientMessage::decode(unsafe { std::slice::from_raw_parts(bytes, len) })
+        else {
+            return Status::BadArgument;
+        };
+        if request.protocol_major != ABI_VERSION {
+            return Status::BadVersion;
+        }
+        session.mailbox.admit(&session.commands, request, len)
+    })
+}
+
+/// # Safety
+/// The bytes and len outputs must be writable, aligned and non-overlapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn malachi_poll(handle: u64, bytes: *mut *const u8, len: *mut usize) -> i32 {
+    boundary(|| {
+        if bytes.is_null() || len.is_null() {
+            return Status::BadArgument;
+        }
+        unsafe {
+            bytes.write(std::ptr::null());
+            len.write(0);
+        }
+        let Some(session) = session(handle) else {
+            return Status::BadHandle;
+        };
+        let Some(batch) = session.mailbox.take() else {
+            return Status::Ok;
+        };
+        let owned = batch.encode_to_vec().into_boxed_slice();
+        let count = owned.len();
+        let ptr = Box::into_raw(owned).cast::<u8>();
+        unsafe {
+            bytes.write(ptr);
+            len.write(count);
+        }
+        Status::Batch
+    })
+}
+
+/// # Safety
+/// Pass the exact pointer and length returned by a successful poll, once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn malachi_free(bytes: *const u8, len: usize) {
+    if !bytes.is_null() && len != 0 {
+        unsafe {
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                bytes.cast_mut(),
+                len,
+            )));
+        }
     }
-    if let Some(state) = STATE.get() {
-        let mut rx = state.engine.subscribe();
-        state.runtime.spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(event) => {
-                        if let Some(bytes) = encode_event(&event) {
-                            push(bytes);
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn malachi_close(handle: u64) -> i32 {
+    boundary(|| {
+        let session = {
+            let mut open = OPEN.lock();
+            let Slot::Open(session) = &*open else {
+                return Status::BadHandle;
+            };
+            if session.id != handle {
+                return Status::BadHandle;
+            }
+            let session = session.clone();
+            *open = Slot::Transition;
+            session
+        };
+        let _transition = Transition(true);
+        session.mailbox.close();
+        session.cancel.cancel();
+        let Some(executor) = session.executor.lock().take() else {
+            return Status::Internal;
+        };
+        let Executor {
+            runtime,
+            engine,
+            worker,
+            events,
+        } = executor;
+        let status = runtime.block_on(async {
+            let worker = worker.await;
+            let _ = events.await;
+            if engine.stop().await.is_err() {
+                Status::RestorePending
+            } else if worker.is_err() {
+                Status::Internal
+            } else {
+                Status::Ok
             }
         });
-    }
-    0
-}
-
-#[no_mangle]
-pub extern "C" fn malachi_poll_fd() -> c_int {
-    state().map(|item| item.read_fd).unwrap_or(-1)
-}
-
-#[no_mangle]
-pub extern "C" fn malachi_submit(ptr: *const u8, len: usize) -> c_int {
-    let Some(state) = state() else { return -1 };
-    if ptr.is_null() || len == 0 {
-        return -2;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-    let engine = state.engine.clone();
-    state.runtime.spawn(async move {
-        let response = handle_command(&engine, &bytes).await;
-        push(response);
-    });
-    0
-}
-
-#[no_mangle]
-pub extern "C" fn malachi_poll(out_ptr: *mut *mut u8, out_len: *mut usize) -> c_int {
-    let Some(state) = state() else { return -1 };
-    if out_ptr.is_null() || out_len.is_null() {
-        return -2;
-    }
-    let Some(bytes) = state.queue.lock().pop_front() else {
-        return 0;
-    };
-    let len = bytes.len();
-    let mut boxed = bytes.into_boxed_slice();
-    let ptr = boxed.as_mut_ptr();
-    std::mem::forget(boxed);
-    unsafe {
-        *out_ptr = ptr;
-        *out_len = len;
-    }
-    1
-}
-
-#[no_mangle]
-pub extern "C" fn malachi_free(ptr: *mut u8, len: usize) {
-    if ptr.is_null() || len == 0 {
-        return;
-    }
-    unsafe {
-        drop(Vec::from_raw_parts(ptr, len, len));
-    }
-}
-
-fn default_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join("Library/Application Support/Malachi")
-}
-
-async fn handle_command(engine: &std::sync::Arc<Engine>, bytes: &[u8]) -> Vec<u8> {
-    let message = match pb::ClientMessage::decode(bytes) {
-        Ok(message) => message,
-        Err(err) => {
-            return result_message(0, false, &format!("无法解析命令：{err}"), &engine.snapshot(), &[])
-        }
-    };
-    let id = message.request_id;
-    let Some(body) = message.body else {
-        return result_message(id, false, "命令为空", &engine.snapshot(), &[]);
-    };
-    use pb::client_message::Body;
-    match body {
-        Body::Validate(req) => match engine.validate(&req.yaml).await {
-            Ok(text) => result_message(id, true, &text, &engine.snapshot(), &[]),
-            Err(err) => result_message(id, false, &err.message, &engine.snapshot(), &[]),
-        },
-        Body::Apply(req) => {
-            let listen = req.has_listen.then(|| listen_from(req.listen.as_ref()));
-            match engine.apply(&req.yaml, &req.profile_name, listen).await {
-                Ok(snapshot) => result_message(id, true, "配置已应用", &snapshot, &[]),
-                Err(err) => result_message(id, false, &err.message, &engine.snapshot(), &[]),
-            }
-        }
-        Body::Start(_) => match engine.start().await {
-            Ok(snapshot) => result_message(id, true, "代理已启动", &snapshot, &[]),
-            Err(err) => result_message(id, false, &err.message, &engine.snapshot(), &[]),
-        },
-        Body::Stop(_) => match engine.stop().await {
-            Ok(snapshot) => result_message(id, true, "代理已停止", &snapshot, &[]),
-            Err(err) => result_message(id, false, &err.message, &engine.snapshot(), &[]),
-        },
-        Body::SetMode(req) => match engine.set_mode(&req.mode).await {
-            Ok(snapshot) => result_message(id, true, "", &snapshot, &[]),
-            Err(err) => result_message(id, false, &err.message, &engine.snapshot(), &[]),
-        },
-        Body::Select(req) => match engine.select(&req.group, &req.proxy).await {
-            Ok(snapshot) => result_message(id, true, "", &snapshot, &[]),
-            Err(err) => result_message(id, false, &err.message, &engine.snapshot(), &[]),
-        },
-        Body::TestDelay(req) => match engine
-            .test_delay(&req.name, &req.url, req.timeout_ms)
-            .await
-        {
-            Ok((snapshot, delays)) => result_message(id, true, "", &snapshot, &delays),
-            Err(err) => result_message(id, false, &err.message, &engine.snapshot(), &[]),
-        },
-        Body::CloseConnection(req) => match engine.close_connection(req.id).await {
-            Ok(snapshot) => result_message(id, true, "", &snapshot, &[]),
-            Err(err) => result_message(id, false, &err.message, &engine.snapshot(), &[]),
-        },
-        Body::SetSystemProxy(req) => match engine.set_system_proxy(req.enabled).await {
-            Ok(snapshot) => result_message(id, true, "", &snapshot, &[]),
-            Err(err) => result_message(id, false, &err.message, &engine.snapshot(), &[]),
-        },
-        Body::GetSnapshot(_) => result_message(id, true, "", &engine.snapshot(), &[]),
-        Body::FetchSubscription(req) => {
-            let response = match engine.fetch_subscription(&req.url, &req.user_agent).await {
-                Ok(yaml) => pb::ServerMessage {
-                    request_id: id,
-                    body: Some(pb::server_message::Body::Subscription(pb::SubscriptionResult {
-                        ok: true,
-                        message: String::new(),
-                        yaml,
-                    })),
-                },
-                Err(err) => pb::ServerMessage {
-                    request_id: id,
-                    body: Some(pb::server_message::Body::Subscription(pb::SubscriptionResult {
-                        ok: false,
-                        message: err.message,
-                        yaml: String::new(),
-                    })),
-                },
-            };
-            response.encode_to_vec()
-        }
-        Body::SetLogLevel(req) => match engine.set_log_level(&req.level).await {
-            Ok(snapshot) => result_message(id, true, "", &snapshot, &[]),
-            Err(err) => result_message(id, false, &err.message, &engine.snapshot(), &[]),
-        },
-    }
-}
-
-fn listen_from(listen: Option<&pb::ListenOverride>) -> malachi_core::config::ListenOverride {
-    let Some(listen) = listen else {
-        return malachi_core::config::ListenOverride {
-            http: None,
-            socks: None,
-            mixed: None,
-            allow_lan: None,
-        };
-    };
-    malachi_core::config::ListenOverride {
-        http: listen.set_http.then_some(listen.http_port as u16),
-        socks: listen.set_socks.then_some(listen.socks_port as u16),
-        mixed: listen.set_mixed.then_some(listen.mixed_port as u16),
-        allow_lan: listen.set_allow_lan.then_some(listen.allow_lan),
-    }
-}
-
-fn result_message(
-    id: u64,
-    ok: bool,
-    message: &str,
-    snapshot: &Snapshot,
-    delays: &[malachi_core::snapshot::DelaySnap],
-) -> Vec<u8> {
-    pb::ServerMessage {
-        request_id: id,
-        body: Some(pb::server_message::Body::Result(pb::CommandResult {
-            ok,
-            message: message.to_string(),
-            snapshot: Some(snapshot_to_pb(snapshot)),
-            delays: delays.iter().map(delay_to_pb).collect(),
-        })),
-    }
-    .encode_to_vec()
-}
-
-fn encode_event(event: &CoreEvent) -> Option<Vec<u8>> {
-    let body = match event {
-        CoreEvent::Log(log) => pb::event::Body::Log(log_to_pb(log)),
-        CoreEvent::Connection(conn) => pb::event::Body::Connection(conn_to_pb(conn)),
-        CoreEvent::Delay(delay) => pb::event::Body::ProxyDelay(delay_to_pb(delay)),
-        CoreEvent::Snapshot(snapshot) => pb::event::Body::Snapshot(snapshot_to_pb(snapshot)),
-    };
-    Some(
-        pb::ServerMessage {
-            request_id: 0,
-            body: Some(pb::server_message::Body::Event(pb::Event { body: Some(body) })),
-        }
-        .encode_to_vec(),
-    )
-}
-
-fn snapshot_to_pb(snapshot: &Snapshot) -> pb::Snapshot {
-    pb::Snapshot {
-        running: snapshot.running,
-        mode: snapshot.mode.clone(),
-        profile_name: snapshot.profile_name.clone(),
-        system_proxy: snapshot.system_proxy,
-        traffic: Some(pb::Traffic {
-            upload_total: snapshot.traffic.upload_total,
-            download_total: snapshot.traffic.download_total,
-            upload_speed: snapshot.traffic.upload_speed,
-            download_speed: snapshot.traffic.download_speed,
-        }),
-        proxies: snapshot.proxies.iter().map(proxy_to_pb).collect(),
-        groups: snapshot.groups.iter().map(group_to_pb).collect(),
-        rules: snapshot.rules.iter().map(rule_to_pb).collect(),
-        connections: snapshot.connections.iter().map(conn_to_pb).collect(),
-        logs: snapshot.logs.iter().map(log_to_pb).collect(),
-        listen: Some(pb::ListenView {
-            http_port: snapshot.listen.http_port,
-            socks_port: snapshot.listen.socks_port,
-            mixed_port: snapshot.listen.mixed_port,
-            allow_lan: snapshot.listen.allow_lan,
-            bind: snapshot.listen.bind.clone(),
-            dns_enabled: snapshot.listen.dns_enabled,
-            dns_listen: snapshot.listen.dns_listen.clone(),
-        }),
-        has_config: snapshot.has_config,
-        warnings: snapshot.warnings.clone(),
-        version: snapshot.version.clone(),
-    }
-}
-
-fn proxy_to_pb(item: &malachi_core::snapshot::ProxySnap) -> pb::ProxyView {
-    pb::ProxyView {
-        name: item.name.clone(),
-        kind: item.kind.clone(),
-        server: item.server.clone(),
-        port: item.port,
-        delay_ms: item.delay_ms,
-        has_delay: item.has_delay,
-        error: item.error.clone(),
-        udp: item.udp,
-    }
-}
-
-fn group_to_pb(item: &malachi_core::snapshot::GroupSnap) -> pb::GroupView {
-    pb::GroupView {
-        name: item.name.clone(),
-        kind: item.kind.clone(),
-        now: item.now.clone(),
-        proxies: item.proxies.clone(),
-    }
-}
-
-fn rule_to_pb(item: &malachi_core::snapshot::RuleSnap) -> pb::RuleView {
-    pb::RuleView {
-        r#type: item.kind.clone(),
-        payload: item.payload.clone(),
-        target: item.target.clone(),
-        text: item.text.clone(),
-    }
-}
-
-fn conn_to_pb(item: &malachi_core::snapshot::ConnectionSnap) -> pb::ConnectionView {
-    pb::ConnectionView {
-        id: item.id,
-        network: item.network.clone(),
-        source: item.source.clone(),
-        destination: item.destination.clone(),
-        host: item.host.clone(),
-        rule: item.rule.clone(),
-        proxy: item.proxy.clone(),
-        chain: item.chain.clone(),
-        upload: item.upload,
-        download: item.download,
-        start_unix_ms: item.start_unix_ms,
-        end_unix_ms: item.end_unix_ms,
-        active: item.active,
-    }
-}
-
-fn log_to_pb(item: &malachi_core::snapshot::LogSnap) -> pb::LogView {
-    pb::LogView {
-        id: item.id,
-        unix_ms: item.unix_ms,
-        level: item.level.clone(),
-        message: item.message.clone(),
-    }
-}
-
-fn delay_to_pb(item: &malachi_core::snapshot::DelaySnap) -> pb::DelaySample {
-    pb::DelaySample {
-        name: item.name.clone(),
-        delay_ms: item.delay_ms,
-        ok: item.ok,
-        error: item.error.clone(),
-    }
+        runtime.shutdown_timeout(Duration::from_secs(2));
+        status
+    })
 }

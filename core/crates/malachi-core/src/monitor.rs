@@ -1,6 +1,6 @@
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -9,41 +9,57 @@ use tokio::sync::broadcast;
 use crate::config::LogLevel;
 use crate::snapshot::{ConnectionSnap, CoreEvent, LogSnap, TrafficSnap};
 
-struct ConnState {
-    snap: ConnectionSnap,
-    upload: Arc<AtomicU64>,
-    download: Arc<AtomicU64>,
+const CLOSED_LIMIT: usize = 400;
+const LOG_LIMIT: usize = 1000;
+
+#[derive(Default)]
+struct Counters {
+    up: AtomicU64,
+    down: AtomicU64,
 }
 
+#[derive(Clone)]
 pub struct TrafficHandle {
-    pub upload: Arc<AtomicU64>,
-    pub download: Arc<AtomicU64>,
-    pub(crate) global_up: Arc<AtomicU64>,
-    pub(crate) global_down: Arc<AtomicU64>,
+    local: Arc<Counters>,
+    global: Arc<Counters>,
 }
 
 impl TrafficHandle {
     pub fn add_upload(&self, n: u64) {
-        self.upload.fetch_add(n, Ordering::Relaxed);
-        self.global_up.fetch_add(n, Ordering::Relaxed);
+        self.local.up.fetch_add(n, Relaxed);
+        self.global.up.fetch_add(n, Relaxed);
     }
 
     pub fn add_download(&self, n: u64) {
-        self.download.fetch_add(n, Ordering::Relaxed);
-        self.global_down.fetch_add(n, Ordering::Relaxed);
+        self.local.down.fetch_add(n, Relaxed);
+        self.global.down.fetch_add(n, Relaxed);
     }
 }
 
+struct ConnState {
+    snap: ConnectionSnap,
+    counts: Arc<Counters>,
+}
+
+#[derive(Default)]
+struct ConnectionTable {
+    rows: BTreeMap<u64, ConnState>,
+    closed: VecDeque<u64>,
+    next_id: u64,
+}
+
+#[derive(Default)]
+struct RateSample {
+    id: u64,
+    up: u64,
+    down: u64,
+}
+
 pub struct Monitor {
-    conns: Mutex<HashMap<u64, ConnState>>,
-    closed_order: Mutex<VecDeque<u64>>,
-    next_id: AtomicU64,
-    upload: Arc<AtomicU64>,
-    download: Arc<AtomicU64>,
-    upload_speed: AtomicU64,
-    download_speed: AtomicU64,
-    logs: Mutex<VecDeque<LogSnap>>,
-    next_log: AtomicU64,
+    connections: Mutex<ConnectionTable>,
+    counts: Arc<Counters>,
+    speed: Mutex<RateSample>,
+    logs: Mutex<(u64, VecDeque<LogSnap>)>,
     level: Mutex<LogLevel>,
     events: broadcast::Sender<CoreEvent>,
 }
@@ -51,15 +67,10 @@ pub struct Monitor {
 impl Monitor {
     pub fn new(events: broadcast::Sender<CoreEvent>) -> Self {
         Self {
-            conns: Mutex::new(HashMap::new()),
-            closed_order: Mutex::new(VecDeque::new()),
-            next_id: AtomicU64::new(1),
-            upload: Arc::new(AtomicU64::new(0)),
-            download: Arc::new(AtomicU64::new(0)),
-            upload_speed: AtomicU64::new(0),
-            download_speed: AtomicU64::new(0),
-            logs: Mutex::new(VecDeque::new()),
-            next_log: AtomicU64::new(1),
+            connections: Mutex::default(),
+            counts: Arc::default(),
+            speed: Mutex::default(),
+            logs: Mutex::default(),
             level: Mutex::new(LogLevel::Info),
             events,
         }
@@ -74,125 +85,149 @@ impl Monitor {
     }
 
     pub fn log(&self, level: LogLevel, message: impl Into<String>) {
-        if level < self.level() || self.level() == LogLevel::Silent || level == LogLevel::Silent {
+        let threshold = self.level();
+        if level < threshold || level == LogLevel::Silent {
             return;
         }
+        let mut history = self.logs.lock();
+        history.0 += 1;
         let record = LogSnap {
-            id: self.next_log.fetch_add(1, Ordering::Relaxed),
+            id: history.0,
             unix_ms: now_ms(),
-            level: level.as_str().to_string(),
-            message: message.into(),
+            level,
+            message: limit_text(message.into(), 1024),
         };
-        {
-            let mut logs = self.logs.lock();
-            logs.push_back(record.clone());
-            while logs.len() > 1000 {
-                logs.pop_front();
-            }
+        if history.1.len() == LOG_LIMIT {
+            history.1.pop_front();
         }
+        history.1.push_back(record.clone());
         let _ = self.events.send(CoreEvent::Log(record));
     }
 
     pub fn open(&self, mut snap: ConnectionSnap) -> (u64, TrafficHandle) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let upload = Arc::new(AtomicU64::new(0));
-        let download = Arc::new(AtomicU64::new(0));
+        let mut table = self.connections.lock();
+        table.next_id += 1;
+        let id = table.next_id;
+        let local = Arc::<Counters>::default();
         snap.id = id;
-        snap.active = true;
+        snap.revision = 1;
         snap.start_unix_ms = now_ms();
-        snap.end_unix_ms = 0;
-        let view = snap.clone();
-        self.conns.lock().insert(
+        table.rows.insert(
             id,
             ConnState {
-                snap,
-                upload: upload.clone(),
-                download: download.clone(),
+                snap: snap.clone(),
+                counts: local.clone(),
             },
         );
-        let _ = self.events.send(CoreEvent::Connection(view));
+        let _ = self.events.send(CoreEvent::Connection(snap));
         (
             id,
             TrafficHandle {
-                upload,
-                download,
-                global_up: self.upload.clone(),
-                global_down: self.download.clone(),
+                local,
+                global: self.counts.clone(),
             },
         )
     }
 
-    pub fn close(&self, id: u64) {
-        let mut view = None;
-        if let Some(state) = self.conns.lock().get_mut(&id) {
-            if state.snap.active {
-                state.snap.active = false;
-                state.snap.end_unix_ms = now_ms();
-                state.snap.upload = state.upload.load(Ordering::Relaxed);
-                state.snap.download = state.download.load(Ordering::Relaxed);
-                view = Some(state.snap.clone());
-            }
+    pub fn reroute(&self, id: u64, chain: Vec<String>) {
+        let mut table = self.connections.lock();
+        if let Some(state) = table.rows.get_mut(&id)
+            && state.snap.chain != chain
+        {
+            state.snap.leaf = chain.last().cloned().unwrap_or_default();
+            state.snap.chain = chain;
+            state.snap.revision += 1;
+            let _ = self.events.send(CoreEvent::Connection(state.snap.clone()));
         }
-        if let Some(view) = view {
-            let mut order = self.closed_order.lock();
-            order.push_back(id);
-            while order.len() > 400 {
-                if let Some(old) = order.pop_front() {
-                    self.conns.lock().remove(&old);
-                }
+    }
+
+    pub fn close(&self, id: u64) {
+        let mut table = self.connections.lock();
+        if let Some(state) = table.rows.get_mut(&id) {
+            if state.snap.end_unix_ms.is_some() {
+                return;
             }
-            let _ = self.events.send(CoreEvent::Connection(view));
+            state.snap.end_unix_ms = Some(now_ms());
+            state.snap.revision += 1;
+            state.snap.upload = state.counts.up.load(Relaxed);
+            state.snap.download = state.counts.down.load(Relaxed);
+            let _ = self.events.send(CoreEvent::Connection(state.snap.clone()));
+            table.closed.push_back(id);
+            if table.closed.len() > CLOSED_LIMIT {
+                let old = table.closed.pop_front().expect("nonempty history");
+                table.rows.remove(&old);
+            }
         }
     }
 
     pub fn traffic(&self) -> TrafficSnap {
+        let sample = self.speed.lock();
         TrafficSnap {
-            upload_total: self.upload.load(Ordering::Relaxed),
-            download_total: self.download.load(Ordering::Relaxed),
-            upload_speed: self.upload_speed.load(Ordering::Relaxed),
-            download_speed: self.download_speed.load(Ordering::Relaxed),
+            upload_total: self.counts.up.load(Relaxed),
+            download_total: self.counts.down.load(Relaxed),
+            upload_speed: sample.up,
+            download_speed: sample.down,
+            rate_sample_id: sample.id,
         }
     }
 
-    pub fn note_speed(&self, upload_speed: u64, download_speed: u64) {
-        self.upload_speed.store(upload_speed, Ordering::Relaxed);
-        self.download_speed.store(download_speed, Ordering::Relaxed);
-    }
-
-    pub fn connections(&self) -> Vec<ConnectionSnap> {
-        let mut active = Vec::new();
-        let mut closed = Vec::new();
-        for state in self.conns.lock().values() {
-            let mut snap = state.snap.clone();
-            snap.upload = state.upload.load(Ordering::Relaxed);
-            snap.download = state.download.load(Ordering::Relaxed);
-            if snap.active {
-                active.push(snap);
-            } else {
-                closed.push(snap);
-            }
+    pub fn note_speed(&self, up: u64, down: u64) {
+        {
+            let mut sample = self.speed.lock();
+            *sample = RateSample {
+                id: sample.id + 1,
+                up,
+                down,
+            };
         }
-        active.sort_by_key(|item| std::cmp::Reverse(item.id));
-        closed.sort_by_key(|item| std::cmp::Reverse(item.id));
-        active.extend(closed);
-        active
+        let _ = self.events.send(CoreEvent::Traffic(self.traffic()));
     }
 
-    pub fn logs(&self) -> Vec<LogSnap> {
-        self.logs.lock().iter().cloned().collect()
+    pub fn connections(
+        &self,
+        before: Option<u64>,
+        limit: usize,
+        active_only: bool,
+    ) -> Vec<ConnectionSnap> {
+        self.connections
+            .lock()
+            .rows
+            .range(..before.unwrap_or(u64::MAX))
+            .rev()
+            .filter(|(_, state)| !active_only || state.snap.end_unix_ms.is_none())
+            .take(limit)
+            .map(|(_, state)| {
+                let mut snap = state.snap.clone();
+                snap.upload = state.counts.up.load(Relaxed);
+                snap.download = state.counts.down.load(Relaxed);
+                snap
+            })
+            .collect()
     }
 
-    pub fn totals(&self) -> (u64, u64) {
-        (
-            self.upload.load(Ordering::Relaxed),
-            self.download.load(Ordering::Relaxed),
-        )
+    pub fn logs(&self, before: Option<u64>, limit: usize) -> Vec<LogSnap> {
+        self.logs
+            .lock()
+            .1
+            .iter()
+            .rev()
+            .filter(|log| before.is_none_or(|id| log.id < id))
+            .take(limit)
+            .cloned()
+            .collect()
     }
 }
 
-pub fn now_ms() -> i64 {
+pub fn limit_text(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        text.truncate(text.floor_char_boundary(max));
+    }
+    text
+}
+
+fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|item| item.as_millis() as i64)
-        .unwrap_or(0)
+        .unwrap_or_default()
+        .as_millis() as i64
 }

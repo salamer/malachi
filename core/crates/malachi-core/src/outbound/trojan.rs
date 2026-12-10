@@ -1,10 +1,10 @@
 use sha2::{Digest, Sha224};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::addr::{self, socks_addr, Target};
+use crate::addr::{self, Target, socks_addr};
 use crate::config::TlsOptions;
-use crate::outbound::{dial_endpoint, Conn};
-use crate::{bail, Result};
+use crate::outbound::{Conn, dial_endpoint};
+use crate::{Result, bail};
 
 pub async fn connect_tcp(
     server: &str,
@@ -22,6 +22,7 @@ pub async fn connect_tcp(
 pub struct TrojanUdp {
     incoming: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(Target, Vec<u8>)>>,
     writer: tokio::sync::mpsc::Sender<(Target, Vec<u8>)>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl TrojanUdp {
@@ -43,9 +44,9 @@ impl TrojanUdp {
         );
         stream.write_all(&header).await?;
         let (mut reader, mut writer) = tokio::io::split(stream);
-        let (incoming_tx, incoming) = tokio::sync::mpsc::channel(64);
-        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<(Target, Vec<u8>)>(64);
-        tokio::spawn(async move {
+        let (incoming_tx, incoming) = tokio::sync::mpsc::channel(4);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<(Target, Vec<u8>)>(4);
+        let task = tokio::spawn(async move {
             let upload = async {
                 while let Some((target, payload)) = out_rx.recv().await {
                     if write_packet(&mut writer, &target, &payload).await.is_err() {
@@ -65,11 +66,12 @@ impl TrojanUdp {
                     }
                 }
             };
-            tokio::join!(upload, download);
+            tokio::select! { _ = upload => {}, _ = download => {} }
         });
         Ok(Self {
             incoming: tokio::sync::Mutex::new(incoming),
             writer: out_tx,
+            task,
         })
     }
 
@@ -88,6 +90,12 @@ impl TrojanUdp {
             .recv()
             .await
             .ok_or_else(|| crate::Error::new("Trojan UDP 已关闭"))
+    }
+}
+
+impl Drop for TrojanUdp {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 

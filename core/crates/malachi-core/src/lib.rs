@@ -4,8 +4,11 @@ pub mod dns;
 pub mod engine;
 pub mod httputil;
 pub mod inbound;
+mod listeners;
 pub mod monitor;
 pub mod outbound;
+mod probes;
+pub mod profile;
 pub mod relay;
 pub mod rules;
 pub mod runtime;
@@ -14,9 +17,9 @@ pub mod system_proxy;
 pub mod tlsutil;
 
 pub use engine::Engine;
-pub use error::{Error, Result};
-pub use snapshot::{CoreEvent, Snapshot};
+pub use error::{Error, ErrorKind, Result};
+pub use snapshot::{CoreEvent, StateSnap};
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod error;

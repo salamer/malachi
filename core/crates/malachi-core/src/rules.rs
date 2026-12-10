@@ -4,7 +4,7 @@ use ipnet::IpNet;
 use regex::Regex;
 
 use crate::addr::{Host, Network, Target};
-use crate::{bail, Error, Result};
+use crate::{Error, Result, bail};
 
 #[derive(Clone, Debug)]
 pub struct Rule {
@@ -99,6 +99,9 @@ impl Rule {
             no_resolve = true;
             parts.pop();
         }
+        if parts.is_empty() {
+            bail!("空规则");
+        }
         let kind_text = parts[0].to_ascii_uppercase();
         let (payload, target) = if kind_text == "MATCH" {
             if parts.len() != 2 {
@@ -113,9 +116,14 @@ impl Rule {
             let payload = parts[1..parts.len() - 1].join(",");
             (payload, target)
         };
+        if no_resolve && !matches!(kind_text.as_str(), "IP-CIDR" | "IP-CIDR6") {
+            bail!("仅 IP-CIDR 和 IP-CIDR6 支持 no-resolve");
+        }
         let kind = match kind_text.as_str() {
             "DOMAIN" => RuleKind::Domain(payload.to_ascii_lowercase()),
-            "DOMAIN-SUFFIX" => RuleKind::DomainSuffix(payload.trim_start_matches('.').to_ascii_lowercase()),
+            "DOMAIN-SUFFIX" => {
+                RuleKind::DomainSuffix(payload.trim_start_matches('.').to_ascii_lowercase())
+            }
             "DOMAIN-KEYWORD" => RuleKind::DomainKeyword(payload.to_ascii_lowercase()),
             "DOMAIN-REGEX" => {
                 let regex = Regex::new(&payload)
@@ -157,7 +165,6 @@ impl Rule {
             }
             other => bail!("不支持的规则类型 {other}（{input}）"),
         };
-        let _ = no_resolve;
         Ok(Rule {
             kind,
             target,
@@ -166,13 +173,29 @@ impl Rule {
     }
 
     pub fn matches_without_dns(&self, meta: &Meta, resolved: &[IpAddr]) -> MatchResult {
-        let host = meta.target.host_display().to_ascii_lowercase();
+        self.matches_normalized(
+            meta,
+            &meta
+                .target
+                .host_display()
+                .trim_end_matches('.')
+                .to_ascii_lowercase(),
+            resolved,
+        )
+    }
+
+    pub fn matches_normalized(&self, meta: &Meta, host: &str, resolved: &[IpAddr]) -> MatchResult {
         let hit = match &self.kind {
-            RuleKind::Domain(value) => host == *value,
-            RuleKind::DomainSuffix(value) => host == *value || host.ends_with(&format!(".{value}")),
+            RuleKind::Domain(value) => host == value,
+            RuleKind::DomainSuffix(value) => {
+                host == value
+                    || host
+                        .strip_suffix(value)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            }
             RuleKind::DomainKeyword(value) => host.contains(value),
-            RuleKind::DomainRegex { regex, .. } => regex.is_match(&host),
-            RuleKind::DomainWildcard(pattern) => wildcard_match(pattern, &host),
+            RuleKind::DomainRegex { regex, .. } => regex.is_match(host),
+            RuleKind::DomainWildcard(pattern) => wildcard_match(pattern, host),
             RuleKind::IpCidr { net, no_resolve } => {
                 if let Host::Ip(ip) = &meta.target.host {
                     net.contains(ip)
@@ -304,7 +327,8 @@ fn wildcard_match(pattern: &str, host: &str) -> bool {
         let mut star = None;
         let mut mark = 0;
         while hi < host.len() {
-            if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi].eq_ignore_ascii_case(&host[hi]))
+            if pi < pattern.len()
+                && (pattern[pi] == b'?' || pattern[pi].eq_ignore_ascii_case(&host[hi]))
             {
                 pi += 1;
                 hi += 1;

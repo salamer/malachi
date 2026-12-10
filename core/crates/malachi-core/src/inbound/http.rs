@@ -1,161 +1,227 @@
+use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Empty, combinators::UnsyncBoxBody};
+use hyper::body::Incoming;
+use hyper::header::{
+    CONNECTION, HOST, HeaderName, HeaderValue, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION,
+};
+use hyper::service::service_fn;
+use hyper::{HeaderMap, Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpStream;
 
-use crate::addr::{Host, Target};
+use crate::addr::{Network, Target, parse_host};
+use crate::config::LogLevel;
 use crate::engine::Engine;
+use crate::httputil::{http_authority, parse_web_url, request_path};
+use crate::inbound::{Client, HANDSHAKE_TIMEOUT};
 use crate::relay;
-use crate::{bail, Error, Result};
+use crate::runtime::auth_ok;
 
-pub async fn handle(mut socket: TcpStream, engine: Arc<Engine>, inbound_port: u16) {
-    if let Err(err) = serve(&mut socket, &engine, inbound_port).await {
-        engine.log_warn(format!("HTTP 入站：{err}"));
-        let _ = socket
-            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-            .await;
-    }
+type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+
+pub async fn handle(socket: TcpStream, client: Arc<Client>) {
+    let Ok(peer) = socket.peer_addr() else { return };
+    let service = service_fn(|request| {
+        let client = client.clone();
+        async move { Ok::<_, Infallible>(serve(request, client, peer).await) }
+    });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HANDSHAKE_TIMEOUT)
+        .keep_alive(false)
+        .max_buf_size(32 * 1024)
+        .serve_connection(TokioIo::new(socket), service)
+        .with_upgrades()
+        .await;
 }
 
-async fn serve(socket: &mut TcpStream, engine: &Engine, inbound_port: u16) -> Result<()> {
-    let peer = socket.peer_addr()?;
-    let runtime = engine.runtime_arc()?;
-    if !crate::runtime::allow_peer(&runtime, peer.ip()) {
-        bail!("拒绝非回环来源 {peer}");
+async fn serve(
+    mut request: Request<Incoming>,
+    client: Arc<Client>,
+    peer: SocketAddr,
+) -> Response<Body> {
+    let runtime = &client.active.config.runtime;
+    if !runtime.auth.is_empty()
+        && !request
+            .headers()
+            .get(PROXY_AUTHORIZATION)
+            .is_some_and(|value| basic_matches(value, runtime))
+    {
+        let mut reply = empty(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+        reply.headers_mut().insert(
+            PROXY_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"Malachi\""),
+        );
+        return reply;
     }
-    let (head, rest) = read_head(socket).await?;
-    let text = String::from_utf8_lossy(&head);
-    let mut lines = text.split("\r\n");
-    let request = lines.next().unwrap_or("");
-    let mut headers = Vec::new();
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+
+    let target = if request.method() == Method::CONNECT {
+        request
+            .uri()
+            .authority()
+            .and_then(|authority| {
+                if request.uri().scheme().is_some() || request.uri().path_and_query().is_some() {
+                    return None;
+                }
+                Some(Target::new(
+                    parse_host(authority.host()).ok()?,
+                    authority.port_u16()?,
+                ))
+            })
+            .map(|target| (target, None))
+    } else {
+        parse_web_url(&request.uri().to_string(), false)
+            .ok()
+            .and_then(|url| {
+                if url.scheme() != "http" || request.headers().contains_key(hyper::header::UPGRADE)
+                {
+                    return None;
+                }
+                let host = parse_host(url.host_str()?).ok()?;
+                Some((Target::new(host, url.port().unwrap_or(80)), Some(url)))
+            })
+    };
+    let Some((target, url)) = target else {
+        return empty(StatusCode::BAD_REQUEST);
+    };
+    let Ok(meta) = Engine::meta(&client.active, peer, client.port, Network::Tcp, target) else {
+        return empty(StatusCode::BAD_REQUEST);
+    };
+    let mut session = match client
+        .engine
+        .open_tcp(&client.active, &client.run, &meta)
+        .await
+    {
+        Ok(session) => session,
+        Err(err) => {
+            client
+                .engine
+                .monitor()
+                .log(LogLevel::Warning, format!("HTTP 拨号失败：{err}"));
+            return empty(StatusCode::BAD_GATEWAY);
         }
-    }
-    if !runtime.auth.is_empty() {
-        let ok = headers.iter().any(|(name, value)| {
-            name == "proxy-authorization" && basic_matches(value, &runtime.auth)
+    };
+    let Some(remote) = session.remote.take() else {
+        return empty(StatusCode::FORBIDDEN);
+    };
+
+    let permit = client.permit.clone();
+    if let Some(url) = url {
+        let path = request_path(&url);
+        let Ok(uri) = path.parse() else {
+            return empty(StatusCode::BAD_REQUEST);
+        };
+        let Ok(host) = HeaderValue::from_str(&http_authority(&url)) else {
+            return empty(StatusCode::BAD_REQUEST);
+        };
+        *request.uri_mut() = uri;
+        strip_hop_headers(request.headers_mut());
+        request.headers_mut().insert(HOST, host);
+        request
+            .headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+        let io = relay::CountedConnection {
+            stream: remote,
+            traffic: session.traffic,
+        };
+        let Ok(Ok((mut sender, connection))) = tokio::time::timeout(
+            Duration::from_secs(5),
+            hyper::client::conn::http1::handshake(TokioIo::new(io)),
+        )
+        .await
+        else {
+            return empty(StatusCode::BAD_GATEWAY);
+        };
+        let guard = session.guard;
+        client.run.tasks.spawn(async move {
+            let _permit = permit;
+            tokio::select! {
+                biased;
+                _ = guard.cancel.cancelled() => {},
+                _ = connection => {},
+            }
         });
-        if !ok {
-            let _ = socket
-                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Malachi\"\r\nConnection: close\r\n\r\n")
-                .await;
-            bail!("HTTP 代理认证失败");
-        }
+        return match sender.send_request(request).await {
+            Ok(mut response) => {
+                strip_hop_headers(response.headers_mut());
+                response.map(BodyExt::boxed_unsync)
+            }
+            Err(_) => empty(StatusCode::BAD_GATEWAY),
+        };
     }
-    let mut parts = request.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let uri = parts.next().unwrap_or("");
-    let (target, connect) = if method.eq_ignore_ascii_case("CONNECT") {
-        (parse_host_port(uri)?, true)
-    } else {
-        (absolute_target(uri)?, false)
-    };
-    let meta = engine.meta(peer, inbound_port, crate::addr::Network::Tcp, target.clone());
-    let mut session = engine.open_tcp(meta).await?;
-    let Some(mut remote) = session.remote.take() else {
-        let _ = socket
-            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+
+    let upgraded = hyper::upgrade::on(&mut request);
+    let guard = session.guard;
+    client.run.tasks.spawn(async move {
+        let _permit = permit;
+        let stream = tokio::select! {
+            biased;
+            _ = guard.cancel.cancelled() => return,
+            result = upgraded => result,
+        };
+        if let Ok(stream) = stream {
+            let _ = relay::tunnel(
+                TokioIo::new(stream),
+                remote,
+                &session.traffic,
+                &guard.cancel,
+            )
             .await;
-        bail!("连接被拒绝");
-    };
-    if connect {
-        socket
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        if !rest.is_empty() {
-            remote.write_all(&rest).await?;
         }
-    } else {
-        let origin = rewrite_request(request, &target)?;
-        remote.write_all(origin.as_bytes()).await?;
-        remote.write_all(b"\r\n").await?;
-        for (name, value) in &headers {
-            if name == "proxy-authorization" || name == "proxy-connection" {
-                continue;
-            }
-            remote.write_all(format!("{name}: {value}\r\n").as_bytes()).await?;
-        }
-        remote.write_all(b"\r\n").await?;
-        if !rest.is_empty() {
-            remote.write_all(&rest).await?;
-        }
+    });
+    empty(StatusCode::OK)
+}
+
+fn strip_hop_headers(headers: &mut HeaderMap) {
+    let dynamic: Vec<_> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .filter(|name| !matches!(name.as_str(), "content-length" | "host"))
+        .collect();
+    for name in dynamic {
+        headers.remove(name);
     }
-    let cancel = session.cancel.clone();
-    relay::tunnel(socket, remote, session.traffic, cancel).await?;
-    Ok(())
-}
-
-fn basic_matches(value: &str, users: &[(String, String)]) -> bool {
-    let Some(token) = value.trim().strip_prefix("Basic ") else {
-        return false;
-    };
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(token.trim()) else {
-        return false;
-    };
-    let Ok(text) = String::from_utf8(decoded) else {
-        return false;
-    };
-    users.iter().any(|(user, pass)| text == format!("{user}:{pass}"))
-}
-
-fn parse_host_port(value: &str) -> Result<Target> {
-    let (host, port) = crate::config::parse_host_port(value, 443)?;
-    Ok(Target::new(Host::parse(&host), port))
-}
-
-fn absolute_target(uri: &str) -> Result<Target> {
-    let parsed = url::Url::parse(uri).map_err(|_| Error::new(format!("无法解析 HTTP 请求 {uri}")))?;
-    if parsed.scheme() != "http" {
-        bail!("普通 HTTP 代理只转发 http 请求，HTTPS 请使用 CONNECT");
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
     }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| Error::new("HTTP 请求缺少主机"))?;
-    Ok(Target::new(Host::parse(host), parsed.port().unwrap_or(80)))
 }
 
-fn rewrite_request(line: &str, target: &Target) -> Result<String> {
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let uri = parts.next().unwrap_or("/");
-    let version = parts.next().unwrap_or("HTTP/1.1");
-    let path = url::Url::parse(uri)
-        .ok()
-        .map(|item| {
-            let mut path = item.path().to_string();
-            if path.is_empty() {
-                path = "/".into();
-            }
-            if let Some(query) = item.query() {
-                path.push('?');
-                path.push_str(query);
-            }
-            path
-        })
-        .unwrap_or_else(|| "/".into());
-    let _ = target;
-    Ok(format!("{method} {path} {version}"))
+fn basic_matches(value: &HeaderValue, runtime: &crate::runtime::Runtime) -> bool {
+    (|| {
+        let (scheme, raw) = value.to_str().ok()?.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("basic") || raw.len() > 1024 {
+            return None;
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(raw.trim())
+            .ok()?;
+        let (user, pass) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
+        Some(auth_ok(runtime, user, pass))
+    })()
+    .unwrap_or(false)
 }
 
-async fn read_head(socket: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>)> {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 1024];
-    loop {
-        let n = socket.read(&mut tmp).await?;
-        if n == 0 {
-            bail!("HTTP 请求不完整");
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(index) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
-            let rest = buf[index + 4..].to_vec();
-            buf.truncate(index);
-            return Ok((buf, rest));
-        }
-        if buf.len() > 64 * 1024 {
-            bail!("HTTP 请求头过大");
-        }
-    }
+fn empty(status: StatusCode) -> Response<Body> {
+    let mut response = Response::new(Empty::new().map_err(|never| match never {}).boxed_unsync());
+    *response.status_mut() = status;
+    response
 }

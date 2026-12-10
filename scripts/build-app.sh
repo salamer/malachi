@@ -2,29 +2,35 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CORE="$ROOT/core"
 APP_DIR="$ROOT/dist/Malachi.app"
 BIN="$APP_DIR/Contents/MacOS"
 RES="$APP_DIR/Contents/Resources"
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
+export MACOSX_DEPLOYMENT_TARGET=14.0
+
+"$ROOT/scripts/generate-swift.sh"
 
 echo "构建 Rust 内核"
-cd "$CORE"
-cargo build --release -p malachi-ffi
-
-LIB_DIR="${CARGO_TARGET_DIR:-$CORE/target}/release"
-if [[ ! -f "$LIB_DIR/libmalachi_ffi.a" ]]; then
-  echo "没有找到 libmalachi_ffi.a" >&2
+NATIVE="$("$ROOT/scripts/build-core.sh" 2>&1 | tee /dev/stderr | sed -n 's/note: native-static-libs: //p' | tail -n 1)"
+TARGET_BASE="${CARGO_TARGET_DIR:-$ROOT/core/target}"
+LIB="$TARGET_BASE/aarch64-apple-darwin/release/libmalachi_ffi.a"
+if [[ ! -f "$LIB" ]]; then
+  echo "没有找到 $LIB" >&2
   exit 1
 fi
 
-NATIVE="$(cargo rustc --release -p malachi-ffi -- --print native-static-libs 2>&1 | sed -n 's/note: native-static-libs: //p' | tail -n 1)"
+VENDOR="$ROOT/third_party/swift-protobuf"
+if [[ -d "$VENDOR/.build/out/Products/Release" ]]; then
+  SWIFT_OUT="$VENDOR/.build/out/Products/Release"
+else
+  SWIFT_OUT="$VENDOR/.build/release"
+fi
 
 echo "编译 SwiftUI"
 rm -rf "$APP_DIR"
 mkdir -p "$BIN" "$RES/examples"
 cp "$ROOT/app/Info.plist" "$APP_DIR/Contents/Info.plist"
-cp "$ROOT/examples/"*.yaml "$RES/examples/"
+cp "$ROOT/examples/"* "$RES/examples/"
 
 swiftc \
   -parse-as-library \
@@ -32,9 +38,12 @@ swiftc \
   -target arm64-apple-macosx14.0 \
   -sdk "$SDK" \
   -module-name Malachi \
+  -I "$SWIFT_OUT" \
   -o "$BIN/Malachi" \
   "$ROOT/app/Sources/Malachi/"*.swift \
-  -L "$LIB_DIR" \
+  "$ROOT/app/Sources/Malachi/Generated/"*.swift \
+  "$SWIFT_OUT/SwiftProtobuf.o" \
+  -L "$(dirname "$LIB")" \
   -lmalachi_ffi \
   -framework SwiftUI \
   -framework AppKit \

@@ -1,0 +1,4 @@
+module CMalachi {
+    header "malachi.h"
+    export *
+}

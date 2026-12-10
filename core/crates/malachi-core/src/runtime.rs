@@ -1,24 +1,22 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
-use tokio::net::TcpStream;
+use subtle::ConstantTimeEq;
 
-use crate::addr::{Host, Target};
-use crate::config::{
-    bind_ip, Config, GroupConfig, GroupKind, LbStrategy, Mode, ProxyConfig,
-};
+use crate::addr::{Network, Target};
+use crate::config::{Config, GroupConfig, GroupKind, LbStrategy, Mode, ProxyConfig, bind_ip};
 use crate::dns::{DnsEngine, DnsPlan};
 use crate::outbound::{
-    connect_direct_tcp, connect_http, connect_socks_tcp, connect_ss_tcp, connect_trojan_tcp,
-    connect_vless_tcp, prepare_ss_key, AnyTlsPool, AnyTlsSettings, DirectUdp, SocksUdp, SsMethod,
-    SsUdp, TrojanUdp, UdpTransport, VlessUdp, Conn,
+    AnyTlsPool, AnyTlsSettings, Conn, DirectUdp, SocksUdp, SsMethod, SsUdp, TrojanUdp,
+    UdpTransport, VlessUdp, connect_direct_tcp, connect_http, connect_socks_tcp, connect_ss_tcp,
+    connect_trojan_tcp, connect_vless_tcp, prepare_ss_key,
 };
-use crate::rules::{Meta, MatchResult, Rule};
+use crate::rules::{MatchResult, Meta, Rule};
 use crate::snapshot::{GroupSnap, ProxySnap, RuleSnap};
-use crate::{bail, Error, Result};
+use crate::{Result, bail};
 
 pub struct Runtime {
     pub proxies: HashMap<String, Leaf>,
@@ -46,6 +44,7 @@ pub struct GroupRt {
     pub winner: Mutex<String>,
     pub rr: AtomicU64,
     pub used: AtomicBool,
+    pub first_use: tokio::sync::Notify,
 }
 
 pub enum Leaf {
@@ -140,10 +139,10 @@ impl Leaf {
 }
 
 #[derive(Clone, Debug)]
-pub struct Decision {
-    pub proxy: String,
-    pub chain: String,
-    pub rule: String,
+pub struct Decision<'a> {
+    pub policy: &'a str,
+    pub rule: &'a str,
+    pub unmatched: bool,
 }
 
 impl Runtime {
@@ -164,7 +163,7 @@ impl Runtime {
         if !groups.contains_key("GLOBAL") {
             let mut members = proxy_order.clone();
             members.push("DIRECT".into());
-            let mut synthetic = GroupConfig {
+            let synthetic = GroupConfig {
                 name: "GLOBAL".into(),
                 kind: GroupKind::Select,
                 proxies: members,
@@ -177,15 +176,8 @@ impl Runtime {
                 expected_status: Vec::new(),
                 disable_udp: false,
             };
-            let saved_global = saved.get("GLOBAL").cloned();
-            if let Some(choice) = saved_global {
-                if synthetic.proxies.iter().any(|item| item == &choice) {
-                    // group_rt reads saved
-                }
-            }
             group_order.insert(0, "GLOBAL".into());
             groups.insert("GLOBAL".into(), group_rt(&synthetic, saved));
-            let _ = &mut synthetic;
         }
         Ok(Self {
             proxies,
@@ -222,65 +214,54 @@ impl Runtime {
         specs
     }
 
-    pub fn proxy_snaps(&self, delays: &HashMap<String, (Option<u32>, String)>) -> Vec<ProxySnap> {
-        self.proxy_order
-            .iter()
-            .filter_map(|name| {
-                let leaf = self.proxies.get(name)?;
-                let (delay_ms, error) = delays.get(name).cloned().unwrap_or((None, String::new()));
-                let server = leaf.server().to_string();
-                let port = leaf.port();
-                Some(ProxySnap {
-                    name: name.clone(),
-                    kind: leaf.kind().to_string(),
-                    server,
-                    port: port as u32,
-                    delay_ms: delay_ms.unwrap_or(0),
-                    has_delay: delay_ms.is_some(),
-                    error,
-                    udp: leaf.udp(),
-                })
-            })
-            .collect()
+    pub fn proxy_snap(
+        &self,
+        name: &str,
+        delay: Option<&crate::snapshot::DelaySnap>,
+    ) -> Option<ProxySnap> {
+        let leaf = self.proxies.get(name)?;
+        Some(ProxySnap {
+            name: name.into(),
+            kind: leaf.kind().into(),
+            server: leaf.server().into(),
+            port: leaf.port(),
+            delay_ms: delay.and_then(|sample| sample.delay_ms),
+            delay_sample_id: delay.map(|sample| sample.sample_id),
+            error: delay.map_or_else(String::new, |sample| sample.error.clone()),
+            udp: leaf.udp(),
+        })
     }
 
-    pub fn group_snaps(&self) -> Vec<GroupSnap> {
-        self.group_order
-            .iter()
-            .filter_map(|name| {
-                let group = self.groups.get(name)?;
-                let now = match group.config.kind {
-                    GroupKind::Select => group.selected.lock().clone(),
-                    GroupKind::UrlTest | GroupKind::Fallback => {
-                        let winner = group.winner.lock().clone();
-                        if winner.is_empty() {
-                            group.config.proxies.first().cloned().unwrap_or_default()
-                        } else {
-                            winner
-                        }
-                    }
-                    GroupKind::LoadBalance => group.config.strategy.as_str().to_string(),
-                };
-                Some(GroupSnap {
-                    name: name.clone(),
-                    kind: group.config.kind.as_str().to_string(),
-                    now,
-                    proxies: group.config.proxies.clone(),
-                })
-            })
-            .collect()
+    pub fn group_snap(&self, name: &str) -> Option<GroupSnap> {
+        let group = self.groups.get(name)?;
+        let now = match group.config.kind {
+            GroupKind::Select => group.selected.lock().clone(),
+            GroupKind::UrlTest | GroupKind::Fallback => group.winner.lock().clone(),
+            GroupKind::LoadBalance => group.config.strategy.as_str().into(),
+        };
+        Some(GroupSnap {
+            name: name.into(),
+            kind: group.config.kind.as_str().into(),
+            now,
+            member_count: group.config.proxies.len(),
+        })
     }
 
-    pub fn rule_snaps(&self) -> Vec<RuleSnap> {
-        self.rules
-            .iter()
-            .map(|rule| RuleSnap {
-                kind: rule.kind.name().to_string(),
-                payload: rule.kind.payload(),
-                target: rule.target.clone(),
-                text: rule.text.clone(),
-            })
-            .collect()
+    pub fn rule_snap(rule: &Rule) -> RuleSnap {
+        RuleSnap {
+            kind: rule.kind.name().into(),
+            payload: rule.kind.payload(),
+            target: rule.target.clone(),
+            text: rule.text.clone(),
+        }
+    }
+
+    pub fn close_idle_sessions(&self) {
+        for leaf in self.proxies.values() {
+            if let Leaf::AnyTls { pool, .. } = leaf {
+                pool.close_idle();
+            }
+        }
     }
 
     pub fn select(&self, group: &str, proxy: &str) -> Result<()> {
@@ -328,6 +309,7 @@ fn group_rt(group: &GroupConfig, saved: &HashMap<String, String>) -> GroupRt {
         winner: Mutex::new(String::new()),
         rr: AtomicU64::new(0),
         used: AtomicBool::new(false),
+        first_use: tokio::sync::Notify::new(),
     }
 }
 
@@ -453,89 +435,165 @@ fn finish_tls(tls: &crate::config::TlsOptions, server: &str) -> crate::config::T
     tls
 }
 
-pub async fn choose(runtime: &Runtime, dns: &DnsEngine, mode: Mode, meta: &Meta) -> Decision {
-    match mode {
-        Mode::Direct => Decision {
-            proxy: "DIRECT".into(),
-            chain: "DIRECT".into(),
-            rule: "模式 direct".into(),
-        },
-        Mode::Global => Decision {
-            proxy: "GLOBAL".into(),
-            chain: "GLOBAL".into(),
-            rule: "模式 global".into(),
-        },
-        Mode::Rule => {
-            for rule in &runtime.rules {
-                let mut resolved = Vec::new();
-                loop {
-                    match rule.matches_without_dns(meta, &resolved) {
-                        MatchResult::Hit => {
-                            return Decision {
-                                proxy: rule.target.clone(),
-                                chain: rule.target.clone(),
-                                rule: rule.text.clone(),
-                            };
-                        }
-                        MatchResult::Miss => break,
-                        MatchResult::NeedResolve => {
-                            resolved = match &meta.target.host {
-                                Host::Ip(ip) => vec![*ip],
-                                Host::Domain(domain) => {
-                                    dns.lookup(domain, runtime.ipv6).await.unwrap_or_default()
-                                }
-                            };
-                            if resolved.is_empty() {
-                                break;
-                            }
-                        }
-                    }
+pub async fn choose<'a>(
+    runtime: &'a Runtime,
+    dns: &DnsEngine,
+    mode: Mode,
+    meta: &Meta,
+) -> Decision<'a> {
+    if mode == Mode::Direct {
+        return Decision {
+            policy: "DIRECT",
+            rule: "模式 direct",
+            unmatched: false,
+        };
+    }
+    if mode == Mode::Global {
+        return Decision {
+            policy: "GLOBAL",
+            rule: "模式 global",
+            unmatched: false,
+        };
+    }
+    let mut resolved = Vec::new();
+    let mut looked_up = false;
+    let host = meta.target.host_display();
+    for rule in &runtime.rules {
+        let mut matched = rule.matches_normalized(meta, &host, &resolved);
+        if matched == MatchResult::NeedResolve && !looked_up {
+            looked_up = true;
+            resolved = dns.lookup(&host, runtime.ipv6).await.unwrap_or_default();
+            matched = rule.matches_normalized(meta, &host, &resolved);
+        }
+        if matched == MatchResult::Hit {
+            return Decision {
+                policy: rule.target(),
+                rule: rule.text(),
+                unmatched: false,
+            };
+        }
+    }
+    Decision {
+        policy: "DIRECT",
+        rule: "未命中",
+        unmatched: true,
+    }
+}
+
+pub const MAX_ROUTE_ATTEMPTS: usize = 8;
+
+pub fn routes(
+    runtime: &Runtime,
+    policy: &str,
+    target: &Target,
+    network: Network,
+) -> Vec<Vec<String>> {
+    let mut plan = RoutePlan {
+        runtime,
+        network,
+        host: target.host_display(),
+        routes: Vec::new(),
+        path: Vec::new(),
+        remaining: 4096,
+    };
+    plan.push(policy);
+    plan.routes
+}
+
+struct RoutePlan<'a> {
+    runtime: &'a Runtime,
+    network: Network,
+    host: String,
+    routes: Vec<Vec<String>>,
+    path: Vec<String>,
+    remaining: usize,
+}
+
+impl RoutePlan<'_> {
+    fn push(&mut self, name: &str) {
+        if self.routes.len() >= MAX_ROUTE_ATTEMPTS || self.remaining == 0 {
+            return;
+        }
+        self.remaining -= 1;
+        self.path.push(name.to_owned());
+        match self.runtime.groups.get(name) {
+            Some(group) if self.network != Network::Udp || !group.config.disable_udp => {
+                self.push_group(group);
+            }
+            None if self.network == Network::Tcp
+                || matches!(name, "DIRECT" | "REJECT")
+                || self.runtime.proxies.get(name).is_some_and(Leaf::udp) =>
+            {
+                if !self
+                    .routes
+                    .iter()
+                    .any(|route| route.last() == self.path.last())
+                {
+                    self.routes.push(self.path.clone());
                 }
             }
-            Decision {
-                proxy: "DIRECT".into(),
-                chain: "DIRECT".into(),
-                rule: "未命中".into(),
+            _ => {}
+        }
+        self.path.pop();
+    }
+
+    fn push_group(&mut self, group: &GroupRt) {
+        let members = &group.config.proxies;
+        match group.config.kind {
+            GroupKind::Select => self.push(&group.selected.lock().clone()),
+            GroupKind::UrlTest | GroupKind::Fallback => {
+                if !group.used.swap(true, Ordering::Relaxed) {
+                    group.first_use.notify_one();
+                }
+                let winner = group.winner.lock().clone();
+                if !winner.is_empty() {
+                    self.push(&winner);
+                }
+                for member in members.iter().filter(|member| **member != winner) {
+                    if self.routes.len() == MAX_ROUTE_ATTEMPTS || self.remaining == 0 {
+                        break;
+                    }
+                    self.push(member);
+                }
+            }
+            GroupKind::LoadBalance => {
+                let chosen = match group.config.strategy {
+                    LbStrategy::RoundRobin => {
+                        let index =
+                            group.rr.fetch_add(1, Ordering::Relaxed) as usize % members.len();
+                        &members[index]
+                    }
+                    LbStrategy::ConsistentHashing => members
+                        .iter()
+                        .max_by_key(|member| rendezvous(&self.host, member))
+                        .expect("validated members"),
+                };
+                self.push(chosen);
             }
         }
     }
 }
 
-#[async_recursion::async_recursion]
-pub async fn dial_tcp(
-    runtime: &Runtime,
-    dns: &Arc<DnsEngine>,
-    name: &str,
-    target: &Target,
-    stack: &mut Vec<String>,
-) -> Result<Conn> {
-    if stack.iter().any(|item| item == name) {
-        bail!("策略组循环引用：{}", stack.join(" → "));
-    }
-    stack.push(name.to_string());
-    let result = dial_tcp_inner(runtime, dns, name, target, stack).await;
-    stack.pop();
-    result
+fn rendezvous(host: &str, member: &str) -> u64 {
+    let mut input = blake3::Hasher::new();
+    input.update(host.as_bytes());
+    input.update(&[0]);
+    input.update(member.as_bytes());
+    let hash = input.finalize();
+    u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("hash prefix"))
 }
 
-async fn dial_tcp_inner(
+pub async fn dial_tcp_leaf(
     runtime: &Runtime,
     dns: &Arc<DnsEngine>,
     name: &str,
     target: &Target,
-    stack: &mut Vec<String>,
 ) -> Result<Conn> {
     if name == "DIRECT" {
         return connect_direct_tcp(dns, target, runtime.ipv6).await;
     }
-    if name == "REJECT" {
-        bail!("连接被规则拒绝");
-    }
-    if let Some(group) = runtime.groups.get(name) {
-        return dial_group_tcp(runtime, dns, group, target, stack).await;
-    }
     let Some(leaf) = runtime.proxies.get(name) else {
-        bail!("找不到出站 {name}");
+        bail!("无法拨号：{name}");
     };
     match leaf {
         Leaf::Shadowsocks {
@@ -545,8 +603,7 @@ async fn dial_tcp_inner(
             key,
             ..
         } => {
-            let addr = crate::tlsutil::resolve_socket(server, *port, runtime.ipv6).await?;
-            let tcp = TcpStream::connect(addr).await?;
+            let tcp = crate::tlsutil::connect_host(server, *port, runtime.ipv6).await?;
             connect_ss_tcp(tcp, *method, key.clone(), target).await
         }
         Leaf::Trojan {
@@ -582,140 +639,16 @@ async fn dial_tcp_inner(
     }
 }
 
-async fn dial_group_tcp(
+pub async fn dial_udp_leaf(
     runtime: &Runtime,
     dns: &Arc<DnsEngine>,
-    group: &GroupRt,
+    name: &str,
     target: &Target,
-    stack: &mut Vec<String>,
-) -> Result<Conn> {
-    let members = group.config.proxies.clone();
-    if members.is_empty() {
-        bail!("策略组 {} 没有成员", group.config.name);
-    }
-    match group.config.kind {
-        GroupKind::Select => {
-            let selected = group.selected.lock().clone();
-            let name = if members.iter().any(|item| item == &selected) {
-                selected
-            } else {
-                members[0].clone()
-            };
-            dial_tcp(runtime, dns, &name, target, stack).await
-        }
-        GroupKind::UrlTest => {
-            group.used.store(true, Ordering::Relaxed);
-            let winner = group.winner.lock().clone();
-            let mut order = Vec::new();
-            if members.iter().any(|item| item == &winner) {
-                order.push(winner);
-            }
-            for member in &members {
-                if !order.contains(member) {
-                    order.push(member.clone());
-                }
-            }
-            let mut last = Error::new(format!("自动测速组 {} 没有可用节点", group.config.name));
-            for member in order {
-                match dial_tcp(runtime, dns, &member, target, stack).await {
-                    Ok(conn) => return Ok(conn),
-                    Err(err) => last = err,
-                }
-            }
-            Err(last)
-        }
-        GroupKind::Fallback => {
-            group.used.store(true, Ordering::Relaxed);
-            let winner = group.winner.lock().clone();
-            let mut order = Vec::new();
-            if members.iter().any(|item| item == &winner) {
-                order.push(winner);
-            }
-            for member in &members {
-                if !order.contains(member) {
-                    order.push(member.clone());
-                }
-            }
-            let mut last = Error::new(format!("故障转移组 {} 没有可用节点", group.config.name));
-            for member in order {
-                match dial_tcp(runtime, dns, &member, target, stack).await {
-                    Ok(conn) => {
-                        *group.winner.lock() = member;
-                        return Ok(conn);
-                    }
-                    Err(err) => last = err,
-                }
-            }
-            Err(last)
-        }
-        GroupKind::LoadBalance => {
-            let index = match group.config.strategy {
-                LbStrategy::RoundRobin => group.rr.fetch_add(1, Ordering::Relaxed) as usize,
-                LbStrategy::ConsistentHashing => fnv(&target.host_display()) as usize,
-            };
-            let name = &members[index % members.len()];
-            dial_tcp(runtime, dns, name, target, stack).await
-        }
-    }
-}
-
-#[async_recursion::async_recursion]
-pub async fn dial_udp(
-    runtime: &Runtime,
-    dns: &Arc<DnsEngine>,
-    name: &str,
-    stack: &mut Vec<String>,
-) -> Result<UdpTransport> {
-    if stack.iter().any(|item| item == name) {
-        bail!("策略组循环引用：{}", stack.join(" → "));
-    }
-    stack.push(name.to_string());
-    let result = dial_udp_inner(runtime, dns, name, stack).await;
-    stack.pop();
-    result
-}
-
-async fn dial_udp_inner(
-    runtime: &Runtime,
-    dns: &Arc<DnsEngine>,
-    name: &str,
-    stack: &mut Vec<String>,
 ) -> Result<UdpTransport> {
     if name == "DIRECT" {
         return Ok(UdpTransport::Direct(
-            DirectUdp::bind(dns.clone(), runtime.ipv6).await?,
+            DirectUdp::connect(dns, target, runtime.ipv6).await?,
         ));
-    }
-    if name == "REJECT" {
-        bail!("连接被规则拒绝");
-    }
-    if let Some(group) = runtime.groups.get(name) {
-        if group.config.disable_udp {
-            bail!("策略组 {} 关闭了 UDP", group.config.name);
-        }
-        let member = match group.config.kind {
-            GroupKind::Select => {
-                let selected = group.selected.lock().clone();
-                if group.config.proxies.iter().any(|item| item == &selected) {
-                    selected
-                } else {
-                    group.config.proxies[0].clone()
-                }
-            }
-            GroupKind::UrlTest | GroupKind::Fallback => {
-                let winner = group.winner.lock().clone();
-                if group.config.proxies.iter().any(|item| item == &winner) {
-                    winner
-                } else {
-                    group.config.proxies[0].clone()
-                }
-            }
-            GroupKind::LoadBalance => {
-                let index = group.rr.fetch_add(1, Ordering::Relaxed) as usize;
-                group.config.proxies[index % group.config.proxies.len()].clone()
-            }
-        };
-        return dial_udp(runtime, dns, &member, stack).await;
     }
     let Some(leaf) = runtime.proxies.get(name) else {
         bail!("找不到出站 {name}");
@@ -751,14 +684,10 @@ async fn dial_udp_inner(
             uuid,
             tls,
             ..
-        } => Ok(UdpTransport::Vless(VlessUdp::create(
-            server.clone(),
-            *port,
-            uuid.clone(),
-            tls.clone(),
-            runtime.ipv6,
-        ))),
-        Leaf::AnyTls { pool, .. } => Ok(UdpTransport::AnyTls(pool.open_udp().await?)),
+        } => Ok(UdpTransport::Vless(
+            VlessUdp::connect(server, *port, uuid, tls, target, runtime.ipv6).await?,
+        )),
+        Leaf::AnyTls { pool, .. } => Ok(UdpTransport::AnyTls(pool.open_udp(target).await?)),
         Leaf::Socks {
             server,
             port,
@@ -771,15 +700,6 @@ async fn dial_udp_inner(
         )),
         Leaf::Http { .. } => bail!("HTTP 上游不支持 UDP"),
     }
-}
-
-fn fnv(text: &str) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in text.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
 }
 
 pub fn allow_peer(runtime: &Runtime, peer: IpAddr) -> bool {
@@ -802,39 +722,5 @@ pub fn auth_ok(runtime: &Runtime, user: &str, password: &str) -> bool {
     runtime
         .auth
         .iter()
-        .any(|(name, pass)| name == user && pass == password)
-}
-
-pub fn chain_for(runtime: &Runtime, name: &str) -> String {
-    let mut seen = HashSet::new();
-    let mut parts = Vec::new();
-    let mut current = name.to_string();
-    while seen.insert(current.clone()) {
-        parts.push(current.clone());
-        if current == "DIRECT" || current == "REJECT" {
-            break;
-        }
-        if let Some(group) = runtime.groups.get(&current) {
-            current = match group.config.kind {
-                GroupKind::Select => group.selected.lock().clone(),
-                GroupKind::UrlTest | GroupKind::Fallback => {
-                    let winner = group.winner.lock().clone();
-                    if winner.is_empty() {
-                        group
-                            .config
-                            .proxies
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| "DIRECT".into())
-                    } else {
-                        winner
-                    }
-                }
-                GroupKind::LoadBalance => break,
-            };
-            continue;
-        }
-        break;
-    }
-    parts.join(" → ")
+        .any(|(name, pass)| name == user && bool::from(pass.as_bytes().ct_eq(password.as_bytes())))
 }

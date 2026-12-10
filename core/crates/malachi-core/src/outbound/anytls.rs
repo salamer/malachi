@@ -1,20 +1,21 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use md5::{Digest, Md5};
 use parking_lot::{Mutex, RwLock};
-use rand::Rng;
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
 
-use crate::addr::{self, socks_addr, Host, Target};
+use crate::addr::{self, Host, Target, socks_addr};
+use crate::outbound::{Conn, DatagramOverStream};
 use crate::tlsutil::{self, client_config, server_name};
-use crate::{bail, Error, Result, VERSION};
+use crate::{Error, ErrorKind, Result, VERSION, bail};
 
 const CMD_WASTE: u8 = 0;
 const CMD_SYN: u8 = 1;
@@ -47,7 +48,7 @@ pub struct AnyTlsSettings {
 struct Padding {
     md5: String,
     stop: u32,
-    scheme: HashMap<String, String>,
+    scheme: HashMap<u32, String>,
 }
 
 impl Padding {
@@ -57,7 +58,10 @@ impl Padding {
     }
 
     fn parse(raw: &[u8]) -> Option<Self> {
-        let text = String::from_utf8_lossy(raw);
+        if raw.len() > 8192 {
+            return None;
+        }
+        let text = std::str::from_utf8(raw).ok()?;
         let mut scheme = HashMap::new();
         let mut stop = None;
         for line in text.split('\n') {
@@ -67,25 +71,22 @@ impl Padding {
             }
             let (key, value) = line.split_once('=')?;
             if key == "stop" {
-                stop = value.parse().ok();
+                stop = value.parse::<u32>().ok().filter(|n| *n <= 256);
+            } else {
+                scheme.insert(key.parse().ok()?, value.to_string());
             }
-            scheme.insert(key.to_string(), value.to_string());
         }
         let stop = stop?;
         let md5 = hex::encode(Md5::digest(raw));
-        Some(Self {
-            md5,
-            stop,
-            scheme,
-        })
+        Some(Self { md5, stop, scheme })
     }
 
     fn sizes(&self, pkt: u32) -> Vec<i32> {
-        let Some(spec) = self.scheme.get(&pkt.to_string()) else {
+        let Some(spec) = self.scheme.get(&pkt) else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for part in spec.split(',') {
+        for part in spec.split(',').take(32) {
             if part == "c" {
                 out.push(-1);
                 continue;
@@ -102,14 +103,14 @@ impl Padding {
             if min > max {
                 std::mem::swap(&mut min, &mut max);
             }
-            if min <= 0 || max <= 0 {
+            if min <= 0 || max > i64::from(u16::MAX) {
                 continue;
             }
             if min == max {
                 out.push(min as i32);
             } else {
                 let span = (max - min) as u64;
-                let pick = rand::thread_rng().gen_range(0..span) as i64 + min;
+                let pick = rand::random_range(0..span) as i64 + min;
                 out.push(pick as i32);
             }
         }
@@ -117,38 +118,30 @@ impl Padding {
     }
 }
 
-enum Cmd {
-    Bytes(Vec<u8>),
-    Shutdown,
-}
-
 struct StreamSlot {
     to_app: Option<DuplexStream>,
-    ready: Option<oneshot::Sender<std::result::Result<(), String>>>,
+    ready: Option<oneshot::Sender<Result<()>>>,
+    peer_closed: CancellationToken,
 }
 
 struct Session {
-    seq: u64,
-    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    tx: mpsc::Sender<Vec<u8>>,
     streams: Mutex<HashMap<u32, StreamSlot>>,
     next_id: AtomicU32,
-    broken: AtomicBool,
-    active: AtomicUsize,
+    cancel: CancellationToken,
     idle_since: Mutex<Instant>,
     server_version: AtomicU8,
+    negotiated: Notify,
+    epoch: u64,
 }
 
 pub struct AnyTlsPool {
     cfg: AnyTlsSettings,
     tls: Arc<rustls::ClientConfig>,
-    padding: Arc<RwLock<Padding>>,
-    inner: Mutex<PoolInner>,
-    seq: AtomicU64,
-}
-
-struct PoolInner {
-    sessions: HashMap<u64, Arc<Session>>,
-    idle: Vec<u64>,
+    padding: Arc<RwLock<Arc<Padding>>>,
+    idle: Mutex<Vec<Arc<Session>>>,
+    epoch: AtomicU64,
+    cleaning: AtomicBool,
 }
 
 impl AnyTlsPool {
@@ -156,312 +149,325 @@ impl AnyTlsPool {
         if cfg.password.is_empty() {
             bail!("AnyTLS 密码为空");
         }
-        let pool = Arc::new(Self {
+        Ok(Arc::new(Self {
             tls: client_config(cfg.skip_verify, &cfg.alpn)?,
             cfg,
-            padding: Arc::new(RwLock::new(Padding::standard())),
-            inner: Mutex::new(PoolInner {
-                sessions: HashMap::new(),
-                idle: Vec::new(),
-            }),
-            seq: AtomicU64::new(0),
-        });
-        let weak = Arc::downgrade(&pool);
-        let interval = pool.cfg.idle_check.max(Duration::from_secs(5));
+            padding: Arc::new(RwLock::new(Arc::new(Padding::standard()))),
+            idle: Mutex::new(Vec::new()),
+            epoch: AtomicU64::new(0),
+            cleaning: AtomicBool::new(false),
+        }))
+    }
+
+    pub async fn connect_tcp(self: &Arc<Self>, target: &Target) -> Result<Conn> {
+        self.ensure_cleanup();
+        let existing = self.take_idle();
+        if let Some(session) = existing {
+            match self.open_stream(session.clone(), target, true).await {
+                Ok(conn) => return Ok(conn),
+                Err(err) if matches!(err.kind, ErrorKind::Network) => {
+                    session.cancel.cancel();
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let session = self.open_session().await?;
+        self.open_stream(session, target, false).await
+    }
+
+    pub async fn open_udp(self: &Arc<Self>, target: &Target) -> Result<AnyTlsUdp> {
+        let magic = Target::new(Host::Domain(UOT_HOST.into()), 0);
+        let mut stream = self.connect_tcp(&magic).await?;
+        let mut header = vec![1];
+        addr::write_socks_addr(&mut header, target);
+        stream.write_all(&header).await?;
+        Ok(AnyTlsUdp(DatagramOverStream::new(stream, target.clone())))
+    }
+
+    fn ensure_cleanup(self: &Arc<Self>) {
+        if self.cleaning.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let interval = self.cfg.idle_check.max(Duration::from_secs(5));
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
                 let Some(pool) = weak.upgrade() else {
-                    break;
+                    return;
                 };
                 pool.cleanup();
             }
         });
-        Ok(pool)
-    }
-
-    pub async fn connect_tcp(self: &Arc<Self>, target: &Target) -> Result<Conn> {
-        if let Some(session) = self.take_idle() {
-            return self.open_on(session, target).await;
-        }
-        self.open_new(target).await
-    }
-
-    pub async fn open_udp(self: &Arc<Self>) -> Result<AnyTlsUdp> {
-        AnyTlsUdp::new(self.clone()).await
     }
 
     fn take_idle(&self) -> Option<Arc<Session>> {
-        let mut inner = self.inner.lock();
-        while let Some(seq) = inner.idle.pop() {
-            if let Some(session) = inner.sessions.get(&seq) {
-                if !session.broken.load(Ordering::Relaxed) {
-                    session.active.store(1, Ordering::Relaxed);
-                    return Some(session.clone());
-                }
+        let mut idle = self.idle.lock();
+        while let Some(session) = idle.pop() {
+            if !session.cancel.is_cancelled() {
+                return Some(session);
             }
         }
         None
     }
 
-    fn make_idle(&self, session: &Arc<Session>) {
-        if session.broken.load(Ordering::Relaxed) {
+    fn make_idle(&self, session: Arc<Session>) {
+        let mut idle = self.idle.lock();
+        if session.cancel.is_cancelled() || session.epoch != self.epoch.load(Ordering::Relaxed) {
+            session.cancel.cancel();
             return;
         }
-        session.active.store(0, Ordering::Relaxed);
         *session.idle_since.lock() = Instant::now();
-        let mut inner = self.inner.lock();
-        if !inner.idle.contains(&session.seq) {
-            inner.idle.push(session.seq);
-            inner.idle.sort_unstable();
+        idle.push(session);
+        if idle.len() > 16 {
+            idle.remove(0).cancel.cancel();
         }
     }
 
     fn cleanup(&self) {
+        let mut idle = self.idle.lock();
+        idle.retain(|session| !session.cancel.is_cancelled());
+        let min = self.cfg.min_idle.min(idle.len());
         let timeout = self.cfg.idle_timeout.max(Duration::from_secs(5));
-        let now = Instant::now();
-        let mut closing = Vec::new();
-        {
-            let mut inner = self.inner.lock();
-            inner.idle.sort_unstable();
-            let mut kept_fresh = 0usize;
-            let mut retained = Vec::new();
-            for seq in inner.idle.iter().rev().copied() {
-                let Some(session) = inner.sessions.get(&seq) else {
-                    continue;
-                };
-                let fresh = now.duration_since(*session.idle_since.lock()) < timeout;
-                if fresh {
-                    kept_fresh += 1;
-                    retained.push(seq);
-                    continue;
-                }
-                if kept_fresh < self.cfg.min_idle {
-                    *session.idle_since.lock() = now;
-                    kept_fresh += 1;
-                    retained.push(seq);
-                    continue;
-                }
-                closing.push(session.clone());
+        let removable = idle.len() - min;
+        let mut index = 0;
+        idle.retain(|session| {
+            index += 1;
+            if index <= removable && session.idle_since.lock().elapsed() >= timeout {
+                session.cancel.cancel();
+                false
+            } else {
+                true
             }
-            retained.sort_unstable();
-            inner.idle = retained;
-        }
-        for session in closing {
-            self.drop_session(&session);
+        });
+    }
+
+    pub fn close_idle(&self) {
+        let mut idle = self.idle.lock();
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        for session in idle.drain(..) {
+            session.cancel.cancel();
         }
     }
 
-    fn drop_session(&self, session: &Session) {
-        session.broken.store(true, Ordering::Relaxed);
-        let _ = session.cmd_tx.send(Cmd::Shutdown);
-        let mut inner = self.inner.lock();
-        inner.sessions.remove(&session.seq);
-        inner.idle.retain(|seq| *seq != session.seq);
-    }
-
-    async fn open_new(self: &Arc<Self>, target: &Target) -> Result<Conn> {
-        let tcp = TcpStream::connect(
-            tlsutil::resolve_socket(&self.cfg.server, self.cfg.port, self.cfg.ipv6).await?,
-        )
-        .await?;
-        tcp.set_nodelay(true).ok();
+    async fn open_session(self: &Arc<Self>) -> Result<Arc<Session>> {
+        let tcp = tlsutil::connect_host(&self.cfg.server, self.cfg.port, self.cfg.ipv6).await?;
         let sni = if self.cfg.sni.is_empty() {
-            self.cfg.server.as_str()
+            &self.cfg.server
         } else {
-            self.cfg.sni.as_str()
+            &self.cfg.sni
         };
-        let connector = TlsConnector::from(self.tls.clone());
-        let mut tls = connector
+        let mut tls = TlsConnector::from(self.tls.clone())
             .connect(server_name(sni)?, tcp)
-            .await
-            .map_err(|err| Error::new(format!("AnyTLS 握手失败：{err}")))?;
+            .await?;
         let padding = self.padding.read().clone();
         let pad = padding.sizes(0).first().copied().unwrap_or(0).max(0) as usize;
         let mut auth = Sha256::digest(self.cfg.password.as_bytes()).to_vec();
         auth.extend_from_slice(&(pad as u16).to_be_bytes());
-        auth.extend(std::iter::repeat(0).take(pad));
+        auth.resize(auth.len() + pad, 0);
         tls.write_all(&auth).await?;
-
-        let (reader, mut writer) = tokio::io::split(tls);
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let initial = frame(
+            CMD_SETTINGS,
+            0,
+            format!("v=2\nclient=malachi/{VERSION}\npadding-md5={}", padding.md5).as_bytes(),
+        );
+        let (reader, writer) = tokio::io::split(tls);
+        let (tx, rx) = mpsc::channel(16);
         let session = Arc::new(Session {
-            seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
-            cmd_tx: cmd_tx.clone(),
+            tx,
             streams: Mutex::new(HashMap::new()),
-            next_id: AtomicU32::new(2),
-            broken: AtomicBool::new(false),
-            active: AtomicUsize::new(1),
+            next_id: AtomicU32::new(1),
+            cancel: CancellationToken::new(),
             idle_since: Mutex::new(Instant::now()),
             server_version: AtomicU8::new(0),
+            negotiated: Notify::new(),
+            epoch: self.epoch.load(Ordering::Relaxed),
         });
-        let stream_id = 1u32;
-        let (app, slot_out, upload) = pipe_ends();
-        let (ready_tx, ready_rx) = oneshot::channel();
-        session.streams.lock().insert(
-            stream_id,
-            StreamSlot {
-                to_app: Some(slot_out),
-                ready: Some(ready_tx),
-            },
-        );
-        {
-            let mut inner = self.inner.lock();
-            inner.sessions.insert(session.seq, session.clone());
-        }
-        let settings_body = format!(
-            "v=2\nclient=malachi/{VERSION}\npadding-md5={}",
-            padding.md5
-        );
-        let settings = frame(CMD_SETTINGS, 0, settings_body.as_bytes());
-        let mut initial = settings;
-        initial.extend(frame(CMD_SYN, stream_id, &[]));
-        initial.extend(frame(CMD_PSH, stream_id, &socks_addr(target)));
-        let padding_ref = self.padding.clone();
-        let version = Arc::new(AtomicU8::new(0));
-        let version_writer = version.clone();
-        let session_for_reader = session.clone();
-        let padding_for_reader = self.padding.clone();
+        let task = session.clone();
+        let padding = self.padding.clone();
         tokio::spawn(async move {
-            let _ = writer_loop(writer, cmd_rx, padding_ref, version_writer, initial).await;
+            tokio::select! {
+                biased;
+                _ = task.cancel.cancelled() => {},
+                _ = writer_loop(writer, rx, padding.clone(), &task, initial) => {},
+                _ = reader_loop(reader, &task, padding) => {},
+            }
+            task.cancel.cancel();
+            for (_, mut slot) in task.streams.lock().drain() {
+                if let Some(tx) = slot.ready.take() {
+                    let _ = tx.send(Err(Error::with_kind(
+                        ErrorKind::Network,
+                        "AnyTLS 会话已断开",
+                    )));
+                }
+            }
         });
-        let pool = self.clone();
-        tokio::spawn(async move {
-            reader_loop(reader, session_for_reader, padding_for_reader, version, pool).await;
-        });
-        spawn_upload(upload, cmd_tx.clone(), stream_id);
-        wait_ready(ready_rx).await?;
-        let session_drop = session.clone();
-        let pool_drop = self.clone();
-        Ok(Box::new(Tracked {
-            inner: app,
-            on_drop: Some(Box::new(move || {
-                pool_drop.make_idle(&session_drop);
-            })),
-        }))
+        Ok(session)
     }
 
-    async fn open_on(self: &Arc<Self>, session: Arc<Session>, target: &Target) -> Result<Conn> {
-        if session.broken.load(Ordering::Relaxed) {
-            self.drop_session(&session);
-            return self.open_new(target).await;
+    async fn open_stream(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+        target: &Target,
+        reused: bool,
+    ) -> Result<Conn> {
+        if session.cancel.is_cancelled() {
+            return Err(Error::with_kind(ErrorKind::Network, "AnyTLS 会话已关闭"));
         }
-        let stream_id = session.next_id.fetch_add(1, Ordering::Relaxed);
-        let (app, slot_out, upload) = pipe_ends();
-        let (ready_tx, ready_rx) = oneshot::channel();
+        let id = session.next_id.fetch_add(1, Ordering::Relaxed);
+        if id == u32::MAX {
+            session.cancel.cancel();
+            return Err(Error::with_kind(
+                ErrorKind::Network,
+                "AnyTLS 会话流标识已用完",
+            ));
+        }
+        let (app_in, to_app) = tokio::io::duplex(64 * 1024);
+        let (upload, app_out) = tokio::io::duplex(64 * 1024);
+        let (ready, mut ack) = oneshot::channel();
+        let released = CancellationToken::new();
+        let peer_closed = CancellationToken::new();
         session.streams.lock().insert(
-            stream_id,
+            id,
             StreamSlot {
-                to_app: Some(slot_out),
-                ready: Some(ready_tx),
+                to_app: Some(to_app),
+                ready: Some(ready),
+                peer_closed: peer_closed.clone(),
             },
         );
-        session
-            .cmd_tx
-            .send(Cmd::Bytes(frame(CMD_SYN, stream_id, &[])))
-            .map_err(|_| Error::new("AnyTLS 会话已关闭"))?;
-        session
-            .cmd_tx
-            .send(Cmd::Bytes(frame(CMD_PSH, stream_id, &socks_addr(target))))
-            .map_err(|_| Error::new("AnyTLS 会话已关闭"))?;
-        spawn_upload(upload, session.cmd_tx.clone(), stream_id);
-        if let Err(err) = wait_ready(ready_rx).await {
-            session.streams.lock().remove(&stream_id);
-            let _ = session.cmd_tx.send(Cmd::Bytes(frame(CMD_FIN, stream_id, &[])));
-            self.make_idle(&session);
-            return Err(err);
-        }
-        let session_drop = session.clone();
-        let pool = self.clone();
-        Ok(Box::new(Tracked {
-            inner: app,
-            on_drop: Some(Box::new(move || {
-                pool.make_idle(&session_drop);
-            })),
-        }))
-    }
-}
-
-fn pipe_ends() -> (Combined, DuplexStream, DuplexStream) {
-    let (app_in, sess_out) = tokio::io::duplex(256 * 1024);
-    let (sess_in, app_out) = tokio::io::duplex(256 * 1024);
-    (
-        Combined {
+        let combined = Combined {
             reader: app_in,
             writer: app_out,
-        },
-        sess_out,
-        sess_in,
-    )
-}
+        };
+        let mut connection = Stream {
+            io: combined,
+            id,
+            released: released.clone(),
+            session: session.clone(),
+            reuse: false,
+        };
+        let mut open = frame(CMD_SYN, id, &[]);
+        open.extend(frame(CMD_PSH, id, &socks_addr(target)));
+        if session.tx.send(open).await.is_err() {
+            session.cancel.cancel();
+            return Err(Error::with_kind(ErrorKind::Network, "AnyTLS 会话已关闭"));
+        }
 
-fn spawn_upload(mut upload: DuplexStream, cmd_tx: mpsc::UnboundedSender<Cmd>, stream_id: u32) {
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 16 * 1024];
-        loop {
-            let n = match upload.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            let mut offset = 0;
-            while offset < n {
-                let end = (offset + 16 * 1024).min(n);
-                if cmd_tx
-                    .send(Cmd::Bytes(frame(CMD_PSH, stream_id, &buf[offset..end])))
-                    .is_err()
-                {
-                    return;
+        let tx_session = session.clone();
+        let pool = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = tx_session.cancel.cancelled() => return,
+                _ = peer_closed.cancelled() => {},
+                result = upload_stream(upload, &tx_session, id) => {
+                    if result.is_err() { tx_session.cancel.cancel(); return; }
                 }
-                offset = end;
+            }
+            tokio::select! {
+                biased;
+                _ = tx_session.cancel.cancelled() => return,
+                _ = released.cancelled() => {},
+            }
+            if let Some(pool) = pool.upgrade() {
+                pool.make_idle(tx_session);
+            } else {
+                tx_session.cancel.cancel();
+            }
+        });
+
+        connection.reuse = true;
+        let version = session.server_version.load(Ordering::Relaxed);
+        if version == 0 {
+            tokio::select! {
+                result = &mut ack => { receive_ack(result)?; return Ok(Box::new(connection)); }
+                _ = session.negotiated.notified() => {},
+                _ = tokio::time::sleep(Duration::from_millis(600)) => {},
             }
         }
-        let _ = cmd_tx.send(Cmd::Bytes(frame(CMD_FIN, stream_id, &[])));
-    });
+        if session.server_version.load(Ordering::Relaxed) >= 2 {
+            let wait = if reused {
+                Duration::from_millis(1700)
+            } else {
+                Duration::from_secs(6)
+            };
+            match tokio::time::timeout(wait, ack).await {
+                Ok(result) => receive_ack(result)?,
+                Err(_) => {
+                    session.cancel.cancel();
+                    return Err(Error::with_kind(
+                        ErrorKind::Network,
+                        "AnyTLS 等待服务器确认超时",
+                    ));
+                }
+            }
+        }
+        Ok(Box::new(connection))
+    }
 }
 
-async fn wait_ready(rx: oneshot::Receiver<std::result::Result<(), String>>) -> Result<()> {
-    match tokio::time::timeout(Duration::from_secs(15), rx).await {
-        Ok(Ok(Ok(()))) => Ok(()),
-        Ok(Ok(Err(message))) => Err(Error::new(format!("AnyTLS 打开流失败：{message}"))),
-        Ok(Err(_)) => Err(Error::new("AnyTLS 会话在收到回应前关闭")),
-        Err(_) => Err(Error::new("AnyTLS 等待服务器确认超时")),
+impl Drop for AnyTlsPool {
+    fn drop(&mut self) {
+        for session in self.idle.get_mut().drain(..) {
+            session.cancel.cancel();
+        }
     }
+}
+
+fn receive_ack(reply: std::result::Result<Result<()>, oneshot::error::RecvError>) -> Result<()> {
+    reply.map_err(|_| Error::with_kind(ErrorKind::Network, "AnyTLS 会话未确认"))?
+}
+
+async fn upload_stream(mut upload: DuplexStream, session: &Session, id: u32) -> Result<()> {
+    let mut buf = [0; 16 * 1024];
+    loop {
+        let n = upload.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        session
+            .tx
+            .send(frame(CMD_PSH, id, &buf[..n]))
+            .await
+            .map_err(|_| Error::new("AnyTLS 会话写入已关闭"))?;
+    }
+    session
+        .tx
+        .send(frame(CMD_FIN, id, &[]))
+        .await
+        .map_err(|_| Error::new("AnyTLS 会话写入已关闭"))?;
+    Ok(())
 }
 
 async fn writer_loop(
     mut io: tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>,
-    mut rx: mpsc::UnboundedReceiver<Cmd>,
-    padding: Arc<RwLock<Padding>>,
-    version: Arc<AtomicU8>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    padding: Arc<RwLock<Arc<Padding>>>,
+    session: &Session,
     initial: Vec<u8>,
 ) -> Result<()> {
-    let mut pkt = 0u32;
+    let mut pkt = 0;
     write_conn(&mut io, &padding, &mut pkt, initial).await?;
     loop {
-        tokio::select! {
-            cmd = rx.recv() => {
-                match cmd {
-                    Some(Cmd::Bytes(data)) => write_conn(&mut io, &padding, &mut pkt, data).await?,
-                    Some(Cmd::Shutdown) | None => break,
-                }
-            }
+        let bytes = tokio::select! {
+            cmd = rx.recv() => match cmd { Some(bytes) => bytes, None => break },
             _ = tokio::time::sleep(Duration::from_secs(30)) => {
-                if version.load(Ordering::Relaxed) >= 2 {
-                    write_conn(&mut io, &padding, &mut pkt, frame(CMD_HEART_REQUEST, 0, &[])).await?;
-                }
+                if session.server_version.load(Ordering::Relaxed) < 2 { continue; }
+                frame(CMD_HEART_REQUEST, 0, &[])
             }
-        }
+        };
+        write_conn(&mut io, &padding, &mut pkt, bytes).await?;
     }
     Ok(())
 }
 
 async fn write_conn<W: AsyncWrite + Unpin>(
     io: &mut W,
-    padding: &RwLock<Padding>,
+    padding: &RwLock<Arc<Padding>>,
     pkt_counter: &mut u32,
     mut data: Vec<u8>,
 ) -> Result<()> {
-    *pkt_counter += 1;
+    *pkt_counter = pkt_counter.saturating_add(1);
     let pkt = *pkt_counter;
     let current = padding.read().clone();
     if pkt < current.stop {
@@ -506,108 +512,78 @@ async fn write_conn<W: AsyncWrite + Unpin>(
 
 async fn reader_loop(
     mut io: tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>,
-    session: Arc<Session>,
-    padding: Arc<RwLock<Padding>>,
-    version: Arc<AtomicU8>,
-    pool: Arc<AnyTlsPool>,
-) {
+    session: &Session,
+    padding: Arc<RwLock<Arc<Padding>>>,
+) -> Result<()> {
+    let mut data = Vec::new();
     loop {
-        let mut header = [0u8; 7];
-        if io.read_exact(&mut header).await.is_err() {
-            break;
-        }
-        let command = header[0];
-        let sid = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
-        let len = u16::from_be_bytes([header[5], header[6]]) as usize;
-        let mut data = vec![0u8; len];
-        if len > 0 && io.read_exact(&mut data).await.is_err() {
-            break;
-        }
+        let command = io.read_u8().await?;
+        let sid = io.read_u32().await?;
+        let len = usize::from(io.read_u16().await?);
+        data.resize(len, 0);
+        io.read_exact(&mut data).await?;
         match command {
-            CMD_WASTE => {}
             CMD_PSH => {
-                signal(&session, sid, Ok(()));
+                signal(session, sid, Ok(()));
                 let writer = session
                     .streams
                     .lock()
                     .get_mut(&sid)
                     .and_then(|slot| slot.to_app.take());
-                if let Some(mut writer) = writer {
-                    if writer.write_all(&data).await.is_ok() {
-                        if let Some(slot) = session.streams.lock().get_mut(&sid) {
-                            slot.to_app = Some(writer);
-                        }
+                if let Some(mut writer) = writer
+                    && writer.write_all(&data).await.is_ok()
+                {
+                    if let Some(slot) = session.streams.lock().get_mut(&sid) {
+                        slot.to_app = Some(writer);
                     }
                 }
             }
-            CMD_FIN => {
-                signal(&session, sid, Err("服务器关闭了流".into()));
-                if let Some(mut slot) = session.streams.lock().remove(&sid) {
-                    slot.to_app.take();
-                }
-            }
-            CMD_ALERT => {
-                let message = String::from_utf8_lossy(&data).to_string();
-                fail_all(&session, &message);
-                break;
-            }
+            CMD_FIN => close_stream(session, sid, "AnyTLS 上游关闭了流"),
+            CMD_ALERT => bail!("AnyTLS 上游关闭了会话"),
             CMD_UPDATE_PADDING => {
                 if let Some(next) = Padding::parse(&data) {
-                    *padding.write() = next;
+                    *padding.write() = Arc::new(next);
                 }
             }
-            CMD_SYNACK => {
-                if data.is_empty() {
-                    signal(&session, sid, Ok(()));
-                } else {
-                    let message = String::from_utf8_lossy(&data).to_string();
-                    signal(&session, sid, Err(message.clone()));
-                    if let Some(mut slot) = session.streams.lock().remove(&sid) {
-                        slot.to_app.take();
-                    }
-                }
-            }
+            CMD_SYNACK if data.is_empty() => signal(session, sid, Ok(())),
+            CMD_SYNACK => close_stream(session, sid, "AnyTLS 上游拒绝打开流"),
             CMD_HEART_REQUEST => {
-                let _ = session
-                    .cmd_tx
-                    .send(Cmd::Bytes(frame(CMD_HEART_RESPONSE, sid, &[])));
+                session
+                    .tx
+                    .send(frame(CMD_HEART_RESPONSE, sid, &[]))
+                    .await
+                    .map_err(|_| Error::new("AnyTLS 会话已关闭"))?;
             }
-            CMD_HEART_RESPONSE => {}
             CMD_SERVER_SETTINGS => {
-                let text = String::from_utf8_lossy(&data);
-                for line in text.split('\n') {
-                    if let Some(value) = line.trim().strip_prefix("v=") {
-                        if let Ok(parsed) = value.trim().parse::<u8>() {
-                            version.store(parsed, Ordering::Relaxed);
-                            session.server_version.store(parsed, Ordering::Relaxed);
-                        }
+                for line in String::from_utf8_lossy(&data).lines() {
+                    if let Some(version) = line
+                        .strip_prefix("v=")
+                        .and_then(|value| value.parse::<u8>().ok())
+                    {
+                        session.server_version.store(version, Ordering::Relaxed);
+                        session.negotiated.notify_one();
                     }
                 }
             }
             _ => {}
         }
     }
-    session.broken.store(true, Ordering::Relaxed);
-    fail_all(&session, "AnyTLS 会话已断开");
-    pool.drop_session(&session);
 }
 
-fn signal(session: &Session, sid: u32, result: std::result::Result<(), String>) {
-    if let Some(slot) = session.streams.lock().get_mut(&sid) {
-        if let Some(tx) = slot.ready.take() {
-            let _ = tx.send(result);
-        }
+fn signal(session: &Session, sid: u32, result: Result<()>) {
+    if let Some(slot) = session.streams.lock().get_mut(&sid)
+        && let Some(tx) = slot.ready.take()
+    {
+        let _ = tx.send(result);
     }
 }
 
-fn fail_all(session: &Session, message: &str) {
-    session.broken.store(true, Ordering::Relaxed);
-    let mut streams = session.streams.lock();
-    for (_, mut slot) in streams.drain() {
+fn close_stream(session: &Session, sid: u32, message: &str) {
+    if let Some(mut slot) = session.streams.lock().remove(&sid) {
+        slot.peer_closed.cancel();
         if let Some(tx) = slot.ready.take() {
-            let _ = tx.send(Err(message.to_string()));
+            let _ = tx.send(Err(Error::new(message)));
         }
-        slot.to_app.take();
     }
 }
 
@@ -625,16 +601,21 @@ struct Combined {
     writer: DuplexStream,
 }
 
-struct Tracked<T> {
-    inner: T,
-    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+struct Stream {
+    io: Combined,
+    id: u32,
+    session: Arc<Session>,
+    released: CancellationToken,
+    reuse: bool,
 }
 
-impl<T> Drop for Tracked<T> {
+impl Drop for Stream {
     fn drop(&mut self) {
-        if let Some(callback) = self.on_drop.take() {
-            callback();
+        self.session.streams.lock().remove(&self.id);
+        if !self.reuse {
+            self.session.cancel.cancel();
         }
+        self.released.cancel();
     }
 }
 
@@ -672,130 +653,47 @@ impl AsyncWrite for Combined {
     }
 }
 
-impl<T: AsyncRead + Unpin> AsyncRead for Tracked<T> {
+impl AsyncRead for Stream {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
     }
 }
 
-impl<T: AsyncWrite + Unpin> AsyncWrite for Tracked<T> {
+impl AsyncWrite for Stream {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-        buf: &[u8],
+        data: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        std::pin::Pin::new(&mut self.io).poll_write(cx, data)
     }
 
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
     }
 
     fn poll_shutdown(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
-type Conn = crate::outbound::Conn;
-
-pub struct AnyTlsUdp {
-    pool: Arc<AnyTlsPool>,
-    incoming: tokio::sync::Mutex<mpsc::Receiver<(Target, Vec<u8>)>>,
-    incoming_tx: mpsc::Sender<(Target, Vec<u8>)>,
-    flows: tokio::sync::Mutex<HashMap<String, mpsc::Sender<Vec<u8>>>>,
-}
+pub struct AnyTlsUdp(DatagramOverStream);
 
 impl AnyTlsUdp {
-    async fn new(pool: Arc<AnyTlsPool>) -> Result<Self> {
-        let (incoming_tx, incoming) = mpsc::channel(64);
-        Ok(Self {
-            pool,
-            incoming: tokio::sync::Mutex::new(incoming),
-            incoming_tx,
-            flows: tokio::sync::Mutex::new(HashMap::new()),
-        })
+    pub async fn send_to(&self, _: &Target, payload: &[u8]) -> Result<()> {
+        self.0.send(payload).await
     }
-
-    pub async fn send_to(&self, target: &Target, payload: &[u8]) -> Result<()> {
-        let key = target.display();
-        let mut flows = self.flows.lock().await;
-        if !flows.contains_key(&key) {
-            let tx = self.open_flow(target).await?;
-            flows.insert(key.clone(), tx);
-        }
-        flows
-            .get(&key)
-            .expect("flow")
-            .send(payload.to_vec())
-            .await
-            .map_err(|_| Error::new("AnyTLS UDP 已关闭"))?;
-        Ok(())
-    }
-
     pub async fn recv_from(&self) -> Result<(Target, Vec<u8>)> {
-        self.incoming
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or_else(|| Error::new("AnyTLS UDP 已关闭"))
-    }
-
-    async fn open_flow(&self, target: &Target) -> Result<mpsc::Sender<Vec<u8>>> {
-        let magic = Target::new(Host::Domain(UOT_HOST.into()), 0);
-        let mut stream = self.pool.connect_tcp(&magic).await?;
-        let mut header = vec![1u8];
-        addr::write_socks_addr(&mut header, target);
-        stream.write_all(&header).await?;
-        let (mut reader, mut writer) = tokio::io::split(stream);
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
-        let incoming = self.incoming_tx.clone();
-        let target_for_read = target.clone();
-        tokio::spawn(async move {
-            let upload = async {
-                while let Some(payload) = rx.recv().await {
-                    let mut packet = (payload.len() as u16).to_be_bytes().to_vec();
-                    packet.extend_from_slice(&payload);
-                    if writer.write_all(&packet).await.is_err() {
-                        break;
-                    }
-                }
-            };
-            let download = async {
-                loop {
-                    let mut len_buf = [0u8; 2];
-                    if reader.read_exact(&mut len_buf).await.is_err() {
-                        break;
-                    }
-                    let len = u16::from_be_bytes(len_buf) as usize;
-                    if len > 65535 {
-                        break;
-                    }
-                    let mut payload = vec![0u8; len];
-                    if len > 0 && reader.read_exact(&mut payload).await.is_err() {
-                        break;
-                    }
-                    if incoming
-                        .send((target_for_read.clone(), payload))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            };
-            tokio::join!(upload, download);
-        });
-        Ok(tx)
+        self.0.recv().await
     }
 }

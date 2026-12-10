@@ -6,9 +6,9 @@ use ipnet::IpNet;
 use serde_yaml::Value;
 
 use crate::rules::Rule;
-use crate::{bail, Error, Result};
+use crate::{Error, Result, bail};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ListenOverride {
     pub http: Option<u16>,
     pub socks: Option<u16>,
@@ -18,6 +18,7 @@ pub struct ListenOverride {
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub(crate) has_listener_setting: bool,
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub mixed_port: Option<u16>,
@@ -117,7 +118,7 @@ impl Default for DnsConfig {
             enhanced_mode: EnhancedMode::RedirHost,
             fake_ip_range: "198.18.0.1/16".into(),
             fake_ip_filter: Vec::new(),
-            nameserver: vec!["1.1.1.1".into(), "8.8.8.8".into()],
+            nameserver: vec!["system".into()],
             fallback: Vec::new(),
             default_nameserver: vec!["1.1.1.1".into(), "8.8.8.8".into()],
             nameserver_policy: Vec::new(),
@@ -314,8 +315,34 @@ pub struct GroupConfig {
     pub disable_udp: bool,
 }
 
+pub const MAX_PROFILE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PROXIES: usize = 4096;
+const MAX_GROUPS: usize = 512;
+const MAX_RULES: usize = 32768;
+const MAX_GROUP_DEPTH: usize = 16;
+
 pub fn parse_config(yaml: &str) -> Result<Config> {
-    let value: Value = serde_yaml::from_str(yaml)?;
+    if yaml.len() > MAX_PROFILE_BYTES {
+        bail!("配置超过 8 MiB");
+    }
+    let options = serde_saphyr::options! {
+        strict_booleans: true,
+        leading_zero_numbers_as_strings: true,
+        alias_limits: serde_saphyr::alias_limits! {
+            max_total_replayed_events: 80_000,
+            max_replay_stack_depth: 16,
+            max_alias_expansions_per_anchor: 512,
+        },
+        budget: serde_saphyr::budget! {
+            max_depth: 64,
+            max_events: 300_000,
+            max_nodes: 200_000,
+            max_total_scalar_bytes: MAX_PROFILE_BYTES,
+            max_recorded_anchor_bytes: 64 * 1024,
+        },
+    };
+    let value: Value =
+        serde_saphyr::from_str_with_options(yaml.trim_start_matches('\u{feff}'), options)?;
     let Some(root) = value.as_mapping() else {
         bail!("配置根节点必须是映射");
     };
@@ -323,6 +350,9 @@ pub fn parse_config(yaml: &str) -> Result<Config> {
     check_root_keys(root, &mut warnings)?;
 
     let mut config = Config {
+        has_listener_setting: ["port", "socks-port", "mixed-port"]
+            .into_iter()
+            .any(|key| root.contains_key(key)),
         http_port: optional_port(root, "port")?,
         socks_port: optional_port(root, "socks-port")?,
         mixed_port: optional_port(root, "mixed-port")?,
@@ -382,6 +412,23 @@ pub fn parse_config(yaml: &str) -> Result<Config> {
         config.rules = parse_rules(value)?;
     }
 
+    let unverified = config
+        .proxies
+        .iter()
+        .filter(|proxy| match proxy {
+            ProxyConfig::Trojan { tls, .. }
+            | ProxyConfig::Vless { tls, .. }
+            | ProxyConfig::AnyTls { tls, .. }
+            | ProxyConfig::Http { tls, .. }
+            | ProxyConfig::Socks { tls, .. } => tls.skip_cert_verify,
+            ProxyConfig::Shadowsocks { .. } => false,
+        })
+        .count();
+    if unverified > 0 {
+        config
+            .warnings
+            .push(format!("{unverified} 个节点配置了 skip-cert-verify"));
+    }
     validate_semantics(&config)?;
     Ok(config)
 }
@@ -402,172 +449,163 @@ pub fn apply_listen_override(config: &mut Config, listen: &ListenOverride) {
 }
 
 fn nonzero(port: u16) -> Option<u16> {
-    if port == 0 {
-        None
-    } else {
-        Some(port)
-    }
+    if port == 0 { None } else { Some(port) }
 }
 
-fn validate_semantics(config: &Config) -> Result<()> {
-    if let Some(ip) = config.bind_address {
-        if !config.allow_lan && !ip.is_loopback() && !ip.is_unspecified() {
-            bail!("allow-lan 为 false 时不能把 bind-address 设为 {ip}");
+pub(crate) fn validate_semantics(config: &Config) -> Result<()> {
+    let bind = bind_ip(config)?;
+    let mut ports = HashSet::new();
+    for port in [config.http_port, config.socks_port, config.mixed_port]
+        .into_iter()
+        .flatten()
+    {
+        if !ports.insert(port) {
+            bail!("监听端口重复：{port}");
         }
     }
-    let mut ports = Vec::new();
-    for (name, port) in [
-        ("port", config.http_port),
-        ("socks-port", config.socks_port),
-        ("mixed-port", config.mixed_port),
-    ] {
-        if let Some(port) = port {
-            if ports.iter().any(|(_, existing)| *existing == port) {
-                bail!("{name} 与其他监听端口重复：{port}");
-            }
-            ports.push((name, port));
+    if config.dns.enable {
+        let addr = dns_listen(&config.dns)?;
+        if !config.allow_lan && !addr.ip().is_loopback() {
+            bail!("DNS 监听非回环地址需要 allow-lan: true");
+        }
+        if ports.contains(&addr.port())
+            && (addr.ip() == bind || addr.ip().is_unspecified() || bind.is_unspecified())
+        {
+            bail!("DNS TCP 和代理监听端口冲突：{}", addr.port());
         }
     }
-
-    let mut names = HashSet::new();
+    let mut nodes = HashSet::new();
     for proxy in &config.proxies {
         let name = proxy.name();
-        if name.eq_ignore_ascii_case("DIRECT") || name.eq_ignore_ascii_case("REJECT") {
-            bail!("节点名 \"{name}\" 是保留字");
+        check_name(name)?;
+        if name.eq_ignore_ascii_case("DIRECT")
+            || name.eq_ignore_ascii_case("REJECT")
+            || name == "GLOBAL"
+        {
+            bail!("节点名 {name} 是保留字");
         }
-        if name == "GLOBAL" {
-            bail!("节点名 GLOBAL 被全局模式占用");
-        }
-        if !names.insert(name.to_string()) {
+        if !nodes.insert(name) {
             bail!("节点名重复：{name}");
         }
     }
-    let mut group_names = HashSet::new();
+    let mut groups = HashMap::new();
+    let mut memberships = 0;
     for group in &config.groups {
-        if group.name.eq_ignore_ascii_case("DIRECT") || group.name.eq_ignore_ascii_case("REJECT")
+        let name = group.name.as_str();
+        check_name(name)?;
+        if name.eq_ignore_ascii_case("DIRECT")
+            || name.eq_ignore_ascii_case("REJECT")
+            || nodes.contains(name)
+            || groups.insert(name, group).is_some()
         {
-            bail!("策略组名 \"{}\" 是保留字", group.name);
+            bail!("策略组名称冲突：{name}");
         }
-        if !group_names.insert(group.name.clone()) {
-            bail!("策略组名重复：{}", group.name);
+        if group.proxies.is_empty() || group.proxies.len() > MAX_PROXIES {
+            bail!("策略组 {name} 的成员数必须在 1 至 {MAX_PROXIES} 之间");
         }
-        if names.contains(&group.name) {
-            bail!("策略组 \"{}\" 与节点重名", group.name);
-        }
-        if group.proxies.is_empty() {
-            bail!("策略组 \"{}\" 没有成员", group.name);
-        }
+        memberships += group.proxies.len();
+    }
+    if memberships > 32768 {
+        bail!("策略组成员引用超过 32768 项");
+    }
+    let known = |name: &str| {
+        matches!(name, "DIRECT" | "REJECT") || nodes.contains(name) || groups.contains_key(name)
+    };
+    for group in &config.groups {
         for member in &group.proxies {
-            if member == "DIRECT" || member == "REJECT" {
-                continue;
-            }
-            let known = names.contains(member)
-                || config.groups.iter().any(|item| &item.name == member);
-            if !known {
-                bail!("策略组 \"{}\" 引用了不存在的成员 \"{member}\"", group.name);
+            if !known(member) {
+                bail!("策略组 {} 引用了不存在的成员 {member}", group.name);
             }
         }
     }
-    detect_cycles(config)?;
-    for rule in &config.rules {
-        let target = rule.target();
-        if target != "DIRECT" && target != "REJECT" && !names.contains(target) && !group_names.contains(target)
-        {
-            bail!("规则 \"{}\" 指向不存在的策略 \"{target}\"", rule.text());
-        }
-    }
-    Ok(())
-}
-
-fn detect_cycles(config: &Config) -> Result<()> {
     let mut visiting = HashSet::new();
-    let mut visited = HashSet::new();
-    for group in &config.groups {
-        visit_group(config, &group.name, &mut visiting, &mut visited)?;
+    let mut depths = HashMap::new();
+    for &name in groups.keys() {
+        group_depth(name, &groups, &mut visiting, &mut depths)?;
+    }
+    for rule in &config.rules {
+        if !known(rule.target()) && rule.target() != "GLOBAL" {
+            bail!("规则指向不存在的策略 {}", rule.target());
+        }
     }
     Ok(())
 }
 
-fn visit_group(
-    config: &Config,
-    name: &str,
-    visiting: &mut HashSet<String>,
-    visited: &mut HashSet<String>,
-) -> Result<()> {
-    if visited.contains(name) {
-        return Ok(());
+fn group_depth<'a>(
+    name: &'a str,
+    groups: &HashMap<&str, &'a GroupConfig>,
+    visiting: &mut HashSet<&'a str>,
+    depths: &mut HashMap<&'a str, usize>,
+) -> Result<usize> {
+    if let Some(depth) = depths.get(name) {
+        return Ok(*depth);
     }
-    if !visiting.insert(name.to_string()) {
-        bail!("策略组存在循环引用：{name}");
+    if visiting.len() >= MAX_GROUP_DEPTH || !visiting.insert(name) {
+        bail!("策略组 {name} 存在循环引用或嵌套超过 {MAX_GROUP_DEPTH} 层");
     }
-    if let Some(group) = config.groups.iter().find(|item| item.name == name) {
-        for member in &group.proxies {
-            if config.groups.iter().any(|item| &item.name == member) {
-                visit_group(config, member, visiting, visited)?;
-            }
+    let mut depth = 1;
+    for member in &groups[name].proxies {
+        if let Some(group) = groups.get(member.as_str()) {
+            depth = depth.max(1 + group_depth(&group.name, groups, visiting, depths)?);
         }
+    }
+    if depth > MAX_GROUP_DEPTH {
+        bail!("策略组 {name} 嵌套超过 {MAX_GROUP_DEPTH} 层");
     }
     visiting.remove(name);
-    visited.insert(name.to_string());
+    depths.insert(name, depth);
+    Ok(depth)
+}
+
+fn check_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+        bail!("节点或策略组名必须是 1 至 256 字节且不能包含控制字符");
+    }
     Ok(())
 }
 
 fn check_root_keys(root: &serde_yaml::Mapping, warnings: &mut Vec<String>) -> Result<()> {
-    const FATAL: &[&str] = &[
-        "tun",
-        "redir-port",
-        "tproxy-port",
-        "ebpf",
-        "iptables",
-        "listeners",
-        "script",
-        "interface-name",
-        "routing-mark",
+    const SUPPORTED: &[&str] = &[
+        "port",
+        "socks-port",
+        "mixed-port",
+        "allow-lan",
+        "bind-address",
+        "lan-allowed-ips",
+        "mode",
+        "log-level",
+        "ipv6",
+        "authentication",
+        "hosts",
+        "dns",
+        "proxies",
+        "proxy-groups",
+        "rules",
     ];
-    const IGNORED: &[&str] = &[
-        "external-controller",
-        "secret",
-        "external-ui",
-        "external-ui-url",
-        "external-doh-server",
-        "profile",
-        "experimental",
-        "unified-delay",
-        "tcp-concurrent",
-        "find-process-mode",
-        "geodata-mode",
-        "geox-url",
-        "geo-auto-update",
-        "geo-update-interval",
-        "geodata-loader",
-        "global-client-fingerprint",
-        "sniffer",
-        "keep-alive-idle",
-        "keep-alive-interval",
-        "disable-keep-alive",
-        "cfw-bypass",
-        "cfw-latency-timeout",
-        "cfw-latency-url",
-        "cfw-conn-break-strategy",
-        "cfw-child-process",
-    ];
-    for key in root.keys() {
-        let Some(name) = key.as_str() else {
+    const UI_ONLY: &[&str] = &["external-ui", "external-ui-url", "external-ui-name"];
+    for (key, value) in root {
+        let name = key
+            .as_str()
+            .ok_or_else(|| Error::new("配置字段名必须是字符串"))?;
+        if SUPPORTED.contains(&name) {
             continue;
-        };
-        if FATAL.contains(&name) && !is_empty_value(root.get(key).unwrap()) {
-            bail!("不支持的配置项 \"{name}\"。当前版本没有 TUN、透明代理或脚本，配置未生效");
         }
-        if name == "proxy-providers" || name == "rule-providers" || name == "sub-rules" {
-            if !is_empty_value(root.get(key).unwrap()) {
-                bail!("不支持 \"{name}\"。请把节点和规则直接写在配置里，不能静默忽略");
-            }
+        if UI_ONLY.contains(&name) {
+            warnings.push(format!("界面字段 {name} 已忽略"));
+        } else if !is_empty_value(value) {
+            bail!("不支持的配置项 {name}");
         }
-        if name == "skip-auth-prefixes" && !is_empty_value(root.get(key).unwrap()) {
-            bail!("不支持 skip-auth-prefixes");
-        }
-        if IGNORED.contains(&name) {
-            warnings.push(format!("已忽略不影响出站选择的字段 {name}"));
+    }
+    Ok(())
+}
+
+fn check_keys(map: &serde_yaml::Mapping, context: &str, allowed: &[&str]) -> Result<()> {
+    for key in map.keys() {
+        let name = key
+            .as_str()
+            .ok_or_else(|| Error::new("配置字段名必须是字符串"))?;
+        if !allowed.contains(&name) {
+            bail!("{context} 包含不支持的字段 {name}");
         }
     }
     Ok(())
@@ -587,29 +625,39 @@ fn parse_dns(value: &Value, ipv6: bool) -> Result<DnsConfig> {
     let Some(map) = value.as_mapping() else {
         bail!("dns 必须是映射");
     };
-    for key in map.keys() {
-        let Some(name) = key.as_str() else {
-            continue;
-        };
-        if matches!(
-            name,
-            "use-hosts" | "use-system-hosts" | "listen" | "enable" | "ipv6"
-                | "enhanced-mode" | "fake-ip-range" | "fake-ip-filter" | "nameserver"
-                | "fallback" | "fallback-filter" | "default-nameserver" | "nameserver-policy"
-                | "respect-rules" | "proxy-server-nameserver" | "direct-nameserver"
-                | "direct-nameserver-follow-policy"
-        ) {
-            continue;
-        }
-        if name.contains("geosite") || name.contains("geoip") {
-            bail!("DNS 配置包含不支持的字段 {name}");
-        }
+    check_keys(
+        map,
+        "dns",
+        &[
+            "enable",
+            "listen",
+            "ipv6",
+            "enhanced-mode",
+            "fake-ip-range",
+            "fake-ip-filter",
+            "nameserver",
+            "fallback",
+            "default-nameserver",
+            "nameserver-policy",
+            "respect-rules",
+            "use-hosts",
+            "use-system-hosts",
+            "fallback-filter",
+        ],
+    )?;
+    if optional_bool(map, "use-hosts")? == Some(false)
+        || optional_bool(map, "use-system-hosts")? == Some(false)
+    {
+        bail!("不支持关闭 dns.use-hosts 或 dns.use-system-hosts");
     }
-    if let Some(filter) = map.get(Value::String("fallback-filter".into())) {
-        reject_geo_filter(filter)?;
-    }
-    if map.get(Value::String("proxy-server-nameserver".into())).is_some() {
-        bail!("不支持 dns.proxy-server-nameserver");
+    if let Some(filter) = map.get("fallback-filter") {
+        let filter = filter
+            .as_mapping()
+            .ok_or_else(|| Error::new("fallback-filter 必须是映射"))?;
+        check_keys(filter, "fallback-filter", &["geoip"])?;
+        if optional_bool(filter, "geoip")?.unwrap_or(false) {
+            bail!("不支持 dns.fallback-filter.geoip");
+        }
     }
     let mut dns = DnsConfig {
         enable: optional_bool(map, "enable")?.unwrap_or(false),
@@ -626,7 +674,7 @@ fn parse_dns(value: &Value, ipv6: bool) -> Result<DnsConfig> {
         ipv6: optional_bool(map, "ipv6")?.unwrap_or(ipv6),
     };
     if dns.nameserver.is_empty() {
-        dns.nameserver = vec!["1.1.1.1".into(), "8.8.8.8".into()];
+        dns.nameserver = vec!["system".into()];
     }
     if dns.default_nameserver.is_empty() {
         dns.default_nameserver = vec!["1.1.1.1".into(), "8.8.8.8".into()];
@@ -642,7 +690,8 @@ fn parse_dns(value: &Value, ipv6: bool) -> Result<DnsConfig> {
     validate_dns_server_list(&dns.fallback, "fallback")?;
     validate_dns_server_list(&dns.default_nameserver, "default-nameserver")?;
     for filter in &dns.fake_ip_filter {
-        if filter.to_ascii_lowercase().contains("geosite:") || filter.to_ascii_lowercase().contains("geoip:")
+        if filter.to_ascii_lowercase().contains("geosite:")
+            || filter.to_ascii_lowercase().contains("geoip:")
         {
             bail!("fake-ip-filter 不支持 \"{filter}\"。请改成域名或通配符");
         }
@@ -669,13 +718,11 @@ fn parse_dns(value: &Value, ipv6: bool) -> Result<DnsConfig> {
             dns.nameserver_policy.push((pattern.to_string(), servers));
         }
     }
-    if !dns.listen.is_empty() {
-        parse_host_port(&dns.listen, 53).map_err(|err| {
-            Error::new(format!("dns.listen 无效：{}", err.message))
-        })?;
-    }
+    dns_listen(&dns)?;
     if dns.respect_rules {
-        bail!("不支持 dns.respect-rules: true。打开后 DNS 会改走出站策略，当前版本不会把它悄悄改成直连");
+        bail!(
+            "不支持 dns.respect-rules: true。打开后 DNS 会改走出站策略，当前版本不会把它悄悄改成直连"
+        );
     }
     Ok(dns)
 }
@@ -690,32 +737,39 @@ pub fn parse_fake_range(value: &str) -> Result<(Ipv4Addr, u8)> {
     let prefix: u8 = prefix
         .parse()
         .map_err(|_| Error::new(format!("fake-ip-range 前缀无效：{value}")))?;
-    if prefix > 32 || prefix == 0 {
-        bail!("fake-ip-range 前缀必须在 1 到 32 之间");
+    if !(8..=30).contains(&prefix) {
+        bail!("fake-ip-range 前缀必须在 8 到 30 之间");
     }
     let mask = u32::MAX << (32 - prefix);
     let network = Ipv4Addr::from(u32::from(addr) & mask);
     Ok((network, prefix))
 }
 
-fn reject_geo_filter(value: &Value) -> Result<()> {
-    let Some(map) = value.as_mapping() else {
-        bail!("fallback-filter 必须是映射");
+pub(crate) fn dns_listen(dns: &DnsConfig) -> Result<std::net::SocketAddr> {
+    let listen = if dns.listen.is_empty() {
+        "127.0.0.1:1053"
+    } else {
+        &dns.listen
     };
-    if optional_bool(map, "geoip")?.unwrap_or(false) {
-        bail!("不支持 dns.fallback-filter.geoip。去掉 GeoIP 过滤后再加载，不能把它当成直连");
+    let addr: std::net::SocketAddr = if let Some(port) = listen.strip_prefix(':') {
+        format!("127.0.0.1:{port}").parse()
+    } else {
+        listen.parse()
     }
-    if map.get(Value::String("geoip-code".into())).is_some()
-        || map.get(Value::String("geosite".into())).is_some()
-    {
-        bail!("不支持 dns.fallback-filter 里的 GeoIP / GeoSite");
+    .map_err(|_| Error::new("dns.listen 必须是 IP:端口"))?;
+    if addr.port() == 0 {
+        bail!("dns.listen 端口必须大于零");
     }
-    Ok(())
+    Ok(addr)
 }
 
 fn validate_dns_server_list(list: &[String], field: &str) -> Result<()> {
+    if list.len() > 8 {
+        bail!("dns.{field} 最多支持 8 个服务器");
+    }
     for item in list {
-        validate_dns_server(item).map_err(|err| Error::new(format!("dns.{field} \"{item}\"：{}", err.message)))?;
+        validate_dns_server(item)
+            .map_err(|err| Error::new(format!("dns.{field}：{}", err.message)))?;
     }
     Ok(())
 }
@@ -732,8 +786,14 @@ pub fn validate_dns_server(item: &str) -> Result<()> {
         return Ok(());
     }
     if lower.starts_with("https://") {
-        let url = url::Url::parse(item).map_err(|err| Error::new(format!("DoH 地址无效：{err}")))?;
-        if url.host_str().is_none() {
+        let url =
+            url::Url::parse(item).map_err(|err| Error::new(format!("DoH 地址无效：{err}")))?;
+        if url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || url.port() == Some(0)
+        {
             bail!("DoH 地址缺少主机名");
         }
         return Ok(());
@@ -744,14 +804,15 @@ pub fn validate_dns_server(item: &str) -> Result<()> {
         .or_else(|| lower.strip_prefix("tls://"))
     {
         let original = &item[item.len() - rest.len()..];
-        parse_host_port(original, if lower.starts_with("tls://") { 853 } else { 53 })?;
-        return Ok(());
+        let (host, port) =
+            parse_host_port(original, if lower.starts_with("tls://") { 853 } else { 53 })?;
+        return validate_endpoint(&host, port);
     }
     if item.contains("://") {
         bail!("不支持的 DNS 方案");
     }
-    parse_host_port(item, 53)?;
-    Ok(())
+    let (host, port) = parse_host_port(item, 53)?;
+    validate_endpoint(&host, port)
 }
 
 pub fn parse_host_port(value: &str, default_port: u16) -> Result<(String, u16)> {
@@ -781,10 +842,20 @@ pub fn parse_host_port(value: &str, default_port: u16) -> Result<(String, u16)> 
     Ok((value.to_string(), default_port))
 }
 
+fn validate_endpoint(host: &str, port: u16) -> Result<()> {
+    if port == 0 || crate::addr::parse_host(host).is_err() {
+        bail!("服务器地址或端口无效");
+    }
+    Ok(())
+}
+
 fn parse_proxies(value: &Value) -> Result<Vec<ProxyConfig>> {
     let Some(list) = value.as_sequence() else {
         bail!("proxies 必须是列表");
     };
+    if list.len() > MAX_PROXIES {
+        bail!("节点超过 {MAX_PROXIES} 个");
+    }
     let mut proxies = Vec::new();
     for item in list {
         proxies.push(parse_proxy(item)?);
@@ -796,19 +867,25 @@ fn parse_proxy(value: &Value) -> Result<ProxyConfig> {
     let Some(map) = value.as_mapping() else {
         bail!("代理节点必须是映射");
     };
-    let kind = required_string(map, "type")?;
+    let kind = required_string(map, "type")?.to_ascii_lowercase();
     let name = required_string(map, "name")?;
-    reject_proxy_features(map, &name)?;
-    let server = required_string(map, "server")?;
+    check_name(&name)?;
+    check_proxy_keys(map, &name, &kind)?;
+    let server = crate::addr::parse_host(&required_string(map, "server")?)?.display();
     let port = required_port(map, "port")?;
     let udp = optional_bool(map, "udp")?.unwrap_or(true);
+    if kind == "http" && optional_bool(map, "udp")? == Some(true) {
+        bail!("HTTP 节点不支持 UDP");
+    }
     match kind.to_ascii_lowercase().as_str() {
         "ss" | "shadowsocks" => {
             let cipher = required_string(map, "cipher")?;
             let password = required_scalar(map, "password")?;
             validate_ss_cipher(&cipher)?;
             if cipher.starts_with("2022-") && password.contains(':') {
-                bail!("节点 {name} 使用了 Shadowsocks 2022 多用户身份头（iPSK:uPSK），当前版本只接受单个 PSK");
+                bail!(
+                    "节点 {name} 使用了 Shadowsocks 2022 多用户身份头（iPSK:uPSK），当前版本只接受单个 PSK"
+                );
             }
             Ok(ProxyConfig::Shadowsocks {
                 name,
@@ -844,10 +921,7 @@ fn parse_proxy(value: &Value) -> Result<ProxyConfig> {
             let uuid = required_string(map, "uuid")?;
             uuid::Uuid::parse_str(&uuid)
                 .map_err(|_| Error::new(format!("节点 {name} 的 UUID 无效")))?;
-            let mut tls = parse_tls(map, false)?;
-            if optional_bool(map, "tls")?.unwrap_or(false) {
-                tls.enabled = true;
-            }
+            let tls = parse_tls(map, false)?;
             Ok(ProxyConfig::Vless {
                 name,
                 server,
@@ -858,8 +932,7 @@ fn parse_proxy(value: &Value) -> Result<ProxyConfig> {
             })
         }
         "anytls" => {
-            let mut tls = parse_tls(map, true)?;
-            tls.enabled = true;
+            let tls = parse_tls(map, true)?;
             Ok(ProxyConfig::AnyTls {
                 name,
                 server,
@@ -869,14 +942,17 @@ fn parse_proxy(value: &Value) -> Result<ProxyConfig> {
                 udp,
                 idle_check: duration_field(map, "idle-session-check-interval", 30)?,
                 idle_timeout: duration_field(map, "idle-session-timeout", 30)?,
-                min_idle: optional_u64(map, "min-idle-session")?.unwrap_or(0) as usize,
+                min_idle: {
+                    let count = optional_u64(map, "min-idle-session")?.unwrap_or(0);
+                    if count > 16 {
+                        bail!("min-idle-session 不能超过 16");
+                    }
+                    count as usize
+                },
             })
         }
         "http" => {
-            let mut tls = parse_tls(map, false)?;
-            if optional_bool(map, "tls")?.unwrap_or(false) {
-                tls.enabled = true;
-            }
+            let tls = parse_tls(map, false)?;
             Ok(ProxyConfig::Http {
                 name,
                 server,
@@ -887,10 +963,7 @@ fn parse_proxy(value: &Value) -> Result<ProxyConfig> {
             })
         }
         "socks" | "socks5" => {
-            let mut tls = parse_tls(map, false)?;
-            if optional_bool(map, "tls")?.unwrap_or(false) {
-                tls.enabled = true;
-            }
+            let tls = parse_tls(map, false)?;
             Ok(ProxyConfig::Socks {
                 name,
                 server,
@@ -911,68 +984,84 @@ fn parse_proxy(value: &Value) -> Result<ProxyConfig> {
 
 fn validate_ss_cipher(cipher: &str) -> Result<()> {
     match cipher.to_ascii_lowercase().as_str() {
-        "aes-128-gcm" | "aes-256-gcm" | "chacha20-ietf-poly1305" | "chacha20-poly1305"
-        | "2022-blake3-aes-128-gcm" | "2022-blake3-aes-256-gcm" => Ok(()),
-        other => bail!("不支持的 Shadowsocks 加密方式 \"{other}\"。支持 AEAD 与 2022-blake3-aes-128/256-gcm"),
+        "aes-128-gcm"
+        | "aes-256-gcm"
+        | "chacha20-ietf-poly1305"
+        | "chacha20-poly1305"
+        | "2022-blake3-aes-128-gcm"
+        | "2022-blake3-aes-256-gcm" => Ok(()),
+        other => bail!(
+            "不支持的 Shadowsocks 加密方式 \"{other}\"。支持 AEAD 与 2022-blake3-aes-128/256-gcm"
+        ),
     }
 }
 
-fn reject_proxy_features(map: &serde_yaml::Mapping, name: &str) -> Result<()> {
-    const FATAL: &[&str] = &[
-        "plugin",
-        "plugin-opts",
-        "obfs",
-        "obfs-opts",
-        "ws-opts",
-        "grpc-opts",
-        "h2-opts",
-        "http-opts",
-        "reality-opts",
-        "smux",
-        "brutal-opts",
-        "dialer-proxy",
-        "interface-name",
-        "routing-mark",
-    ];
-    for key in FATAL {
-        if map.get(Value::String((*key).into())).is_some() {
-            bail!("节点 {name} 使用了不支持的字段 {key}");
-        }
+fn check_proxy_keys(map: &serde_yaml::Mapping, name: &str, kind: &str) -> Result<()> {
+    let extra: &[&str] = match kind {
+        "ss" | "shadowsocks" => &["cipher", "password"],
+        "trojan" => &["password"],
+        "vless" => &["uuid", "flow", "encryption"],
+        "anytls" => &[
+            "password",
+            "idle-session-check-interval",
+            "idle-session-timeout",
+            "min-idle-session",
+        ],
+        "http" | "socks" | "socks5" => &["username", "password"],
+        _ => bail!("节点 {name} 的类型 {kind} 不受支持"),
+    };
+    let mut allowed = vec!["type", "name", "server", "port", "udp", "network"];
+    allowed.extend_from_slice(extra);
+    if !matches!(kind, "ss" | "shadowsocks") {
+        allowed.extend_from_slice(&[
+            "tls",
+            "sni",
+            "servername",
+            "peer",
+            "skip-cert-verify",
+            "alpn",
+        ]);
     }
-    if optional_bool(map, "udp-over-tcp")?.unwrap_or(false) {
-        bail!("节点 {name} 打开了 udp-over-tcp，当前版本不支持该选项");
-    }
+    check_keys(map, &format!("节点 {name}"), &allowed)?;
     if let Some(network) = optional_string(map, "network")? {
-        let lower = network.to_ascii_lowercase();
-        if lower != "tcp" && lower != "raw" {
-            bail!("节点 {name} 的传输 \"{network}\" 不受支持");
+        if !matches!(network.as_str(), "tcp" | "raw") {
+            bail!("节点 {name} 的传输 {network} 不受支持");
         }
     }
     Ok(())
 }
 
-fn parse_tls(map: &serde_yaml::Mapping, default_enabled: bool) -> Result<TlsOptions> {
-    let mut tls = TlsOptions {
-        enabled: default_enabled,
-        sni: optional_string(map, "sni")?
-            .or(optional_string(map, "servername")?)
-            .unwrap_or_default(),
-        skip_cert_verify: optional_bool(map, "skip-cert-verify")?.unwrap_or(false),
-        alpn: string_list(map, "alpn")?,
-    };
-    if tls.sni.is_empty() {
-        if let Some(peer) = optional_string(map, "peer")? {
-            tls.sni = peer;
+fn parse_tls(map: &serde_yaml::Mapping, required: bool) -> Result<TlsOptions> {
+    let enabled = optional_bool(map, "tls")?.unwrap_or(required);
+    if required && !enabled {
+        bail!("该节点类型必须开启 TLS");
+    }
+    let mut sni = String::new();
+    for key in ["sni", "servername", "peer"] {
+        if let Some(value) = optional_string(map, key)? {
+            if value.is_empty() {
+                continue;
+            }
+            let value = crate::addr::parse_host(&value)?.display();
+            if !sni.is_empty() && sni != value {
+                bail!("TLS 服务器名字段相互冲突");
+            }
+            sni = value;
         }
     }
-    let _ = tls;
+    let alpn = string_list(map, "alpn")?;
+    if alpn.len() > 16 || alpn.iter().any(|p| p.is_empty() || p.len() > 255) {
+        bail!("TLS ALPN 列表无效");
+    }
+    let skip_cert_verify = optional_bool(map, "skip-cert-verify")?.unwrap_or(false);
+    if !enabled && (skip_cert_verify || !sni.is_empty() || !alpn.is_empty()) {
+        bail!("需开启 TLS 才能使用 SNI、ALPN 或 skip-cert-verify");
+    }
     Ok(TlsOptions {
-        enabled: default_enabled,
-        sni: optional_string(map, "sni")?
-            .or(optional_string(map, "servername")?)
-            .unwrap_or_default(),
-        skip_cert_verify: optional_bool(map, "skip-cert-verify")?.unwrap_or(false),
-        alpn: string_list(map, "alpn")?,
+        enabled,
+        sni,
+        skip_cert_verify,
+        alpn,
     })
 }
 
@@ -980,6 +1069,9 @@ fn parse_groups(value: &Value) -> Result<Vec<GroupConfig>> {
     let Some(list) = value.as_sequence() else {
         bail!("proxy-groups 必须是列表");
     };
+    if list.len() > MAX_GROUPS {
+        bail!("策略组超过 {MAX_GROUPS} 个");
+    }
     let mut groups = Vec::new();
     for item in list {
         groups.push(parse_group(item)?);
@@ -991,15 +1083,27 @@ fn parse_group(value: &Value) -> Result<GroupConfig> {
     let Some(map) = value.as_mapping() else {
         bail!("策略组必须是映射");
     };
-    if map.get(Value::String("use".into())).is_some()
-        || optional_bool(map, "include-all")?.unwrap_or(false)
-        || optional_bool(map, "include-all-proxies")?.unwrap_or(false)
-    {
-        bail!(
-            "策略组 \"{}\" 使用了代理集合（use / include-all），当前版本不支持",
-            optional_string(map, "name")?.unwrap_or_default()
-        );
-    }
+    check_keys(
+        map,
+        "策略组",
+        &[
+            "name",
+            "type",
+            "proxies",
+            "filter",
+            "exclude-filter",
+            "strategy",
+            "url",
+            "interval",
+            "timeout",
+            "tolerance",
+            "lazy",
+            "expected-status",
+            "disable-udp",
+            "icon",
+            "hidden",
+        ],
+    )?;
     let name = required_string(map, "name")?;
     let kind_text = required_string(map, "type")?;
     let kind = match kind_text.to_ascii_lowercase().as_str() {
@@ -1032,15 +1136,31 @@ fn parse_group(value: &Value) -> Result<GroupConfig> {
         "consistent-hashing" => LbStrategy::ConsistentHashing,
         other => bail!("策略组 {name} 的负载均衡策略 \"{other}\" 不受支持"),
     };
+    let url = optional_string(map, "url")?
+        .unwrap_or_else(|| "http://www.gstatic.com/generate_204".into());
+    crate::httputil::parse_web_url(&url, false)?;
+    let timeout = match map.get("timeout") {
+        None => Duration::from_secs(5),
+        Some(value) if value.as_u64().is_some() => {
+            Duration::from_millis(value.as_u64().unwrap_or_default())
+        }
+        Some(value) => Duration::from_secs(parse_duration_secs(value, "timeout")?),
+    };
+    if !(Duration::from_millis(100)..=Duration::from_secs(30)).contains(&timeout) {
+        bail!("策略组 timeout 必须在 100 至 30000 毫秒之间");
+    }
+    let tolerance = optional_u64(map, "tolerance")?.unwrap_or(50);
+    if tolerance > 30000 {
+        bail!("策略组 tolerance 不能超过 30000 毫秒");
+    }
     Ok(GroupConfig {
         name,
         kind,
         proxies,
-        url: optional_string(map, "url")?
-            .unwrap_or_else(|| "http://www.gstatic.com/generate_204".into()),
+        url,
         interval: duration_field(map, "interval", 300)?,
-        timeout: duration_field(map, "timeout", 5)?,
-        tolerance: optional_u64(map, "tolerance")?.unwrap_or(50),
+        timeout,
+        tolerance,
         lazy: optional_bool(map, "lazy")?.unwrap_or(true),
         strategy,
         expected_status: parse_status_list(map)?,
@@ -1090,11 +1210,17 @@ fn parse_rules(value: &Value) -> Result<Vec<Rule>> {
     let Some(list) = value.as_sequence() else {
         bail!("rules 必须是列表");
     };
+    if list.len() > MAX_RULES {
+        bail!("规则超过 {MAX_RULES} 条");
+    }
     let mut rules = Vec::new();
     for item in list {
         let Some(text) = item.as_str() else {
             bail!("规则必须是字符串");
         };
+        if text.len() > 1024 || text.chars().any(char::is_control) {
+            bail!("规则长度或字符无效");
+        }
         rules.push(Rule::parse(text)?);
     }
     Ok(rules)
@@ -1110,10 +1236,10 @@ fn parse_authentication(value: &Value) -> Result<Vec<(String, String)>> {
             bail!("authentication 的每一项必须是 user:pass");
         };
         let Some((user, pass)) = text.split_once(':') else {
-            bail!("authentication \"{text}\" 缺少冒号");
+            bail!("authentication 项缺少冒号");
         };
-        if user.is_empty() {
-            bail!("authentication 用户名为空");
+        if user.is_empty() || pass.is_empty() || user.len() > 255 || pass.len() > 255 {
+            bail!("认证用户名或密码长度无效");
         }
         users.push((user.to_string(), pass.to_string()));
     }
@@ -1245,7 +1371,9 @@ fn optional_string(map: &serde_yaml::Mapping, key: &str) -> Result<Option<String
     if value.is_null() {
         return Ok(None);
     }
-    scalar_string(value).map(Some).ok_or_else(|| Error::new(format!("{key} 必须是字符串")))
+    scalar_string(value)
+        .map(Some)
+        .ok_or_else(|| Error::new(format!("{key} 必须是字符串")))
 }
 
 fn required_scalar(map: &serde_yaml::Mapping, key: &str) -> Result<String> {
@@ -1345,42 +1473,6 @@ pub fn bind_ip(config: &Config) -> Result<IpAddr> {
     } else {
         Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
     }
-}
-
-/// Decode a subscription body that is either YAML or base64-wrapped YAML.
-pub fn decode_subscription(body: &[u8]) -> Result<String> {
-    let text = String::from_utf8(body.to_vec()).unwrap_or_else(|_| String::new());
-    let trimmed = text.trim().trim_start_matches('\u{feff}');
-    if looks_like_yaml(trimmed) {
-        parse_config(trimmed)?;
-        return Ok(trimmed.to_string());
-    }
-    let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
-    let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &compact)
-        .or_else(|_| {
-            base64::Engine::decode(&base64::engine::general_purpose::STANDARD_NO_PAD, &compact)
-        })
-        .or_else(|_| {
-            base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE, &compact)
-        })
-        .map_err(|_| Error::new("订阅内容既不是 YAML，也不是 Base64 编码的 YAML"))?;
-    let yaml = String::from_utf8(decoded).map_err(|_| Error::new("订阅解码后不是 UTF-8"))?;
-    let yaml = yaml.trim().trim_start_matches('\u{feff}').to_string();
-    if !looks_like_yaml(&yaml) {
-        bail!("订阅解码后仍然不是 Clash YAML");
-    }
-    parse_config(&yaml)?;
-    Ok(yaml)
-}
-
-fn looks_like_yaml(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("proxies:")
-        || lower.contains("proxy-groups:")
-        || lower.contains("rules:")
-        || lower.contains("mixed-port:")
-        || lower.contains("socks-port:")
-        || lower.contains("port:")
 }
 
 #[cfg(test)]

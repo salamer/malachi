@@ -20,6 +20,7 @@ dist/
 *.app
 .DS_Store
 .cargo-home/
+third_party/swift-protobuf/.build/
 
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can

@@ -1,142 +1,110 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::Mutex;
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{broadcast, mpsc};
-use tokio::time::timeout;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::addr::{Host, Network, Target};
-use crate::config::{self, ListenOverride, LogLevel, Mode};
-use crate::dns::{self, DnsEngine};
-use crate::httputil::{read_http_response, split_host_path};
-use crate::inbound;
-use crate::monitor::{now_ms, Monitor, TrafficHandle};
+use crate::config::{self, GroupKind, ListenOverride, LogLevel, Mode};
+use crate::dns::{DnsEngine, FakeRegistry};
+use crate::listeners::{Listeners, RunScope};
+use crate::monitor::{Monitor, TrafficHandle};
+use crate::outbound::{Conn, UdpTransport};
+use crate::probes::Probes;
 use crate::rules::Meta;
-use crate::runtime::{self, chain_for, ListenerKind, Runtime};
-use crate::snapshot::{ConnectionSnap, CoreEvent, DelaySnap, ListenSnap, Snapshot};
-use crate::system_proxy::SystemProxy;
-use crate::tlsutil::{self, client_config, server_name};
-use crate::{bail, Error, Result, VERSION};
+use crate::runtime::{self, Runtime};
+use crate::snapshot::{ConnectionSnap, CoreEvent, ListenSnap, StateSnap};
+use crate::system_proxy::{ProxyTarget, SystemProxy};
+use crate::{Error, ErrorKind, Result};
 
-pub struct TcpSession {
-    pub remote: Option<crate::outbound::Conn>,
-    pub traffic: TrafficHandle,
-    pub cancel: CancellationToken,
-    _guard: ConnGuard,
+const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
+const UDP_IDLE: Duration = Duration::from_secs(60);
+const MAX_ASSOCIATION_FLOWS: usize = 16;
+const DEFAULT_PORT: u16 = 7890;
+
+pub(crate) struct Generation {
+    pub id: u64,
+    pub profile: String,
+    pub runtime: Runtime,
+    pub dns: Arc<DnsEngine>,
+    pub probes: Probes,
 }
 
-struct ConnGuard {
-    id: u64,
-    monitor: Arc<Monitor>,
-    cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+pub(crate) struct Active {
+    pub config: Arc<Generation>,
+    pub mode: Mode,
 }
 
-impl Drop for ConnGuard {
+struct Control {
+    run: Option<RunScope>,
+    listeners: Listeners,
+    system: SystemProxy,
+    background: CancellationToken,
+}
+
+impl Drop for Control {
     fn drop(&mut self) {
-        self.cancels.lock().remove(&self.id);
-        self.monitor.close(self.id);
-    }
-}
-
-pub struct UdpHub {
-    pipes: HashMap<String, mpsc::Sender<(Target, Vec<u8>)>>,
-    incoming: mpsc::Receiver<(Target, Vec<u8>)>,
-    incoming_tx: mpsc::Sender<(Target, Vec<u8>)>,
-    guards: Vec<ConnGuard>,
-}
-
-impl UdpHub {
-    pub fn new() -> Self {
-        let (incoming_tx, incoming) = mpsc::channel(128);
-        Self {
-            pipes: HashMap::new(),
-            incoming,
-            incoming_tx,
-            guards: Vec::new(),
+        self.background.cancel();
+        if let Some(run) = &self.run {
+            run.token.cancel();
         }
     }
-
-    pub async fn recv(&mut self) -> Option<(Target, Vec<u8>)> {
-        self.incoming.recv().await
-    }
-
-    pub fn close(mut self) {
-        self.pipes.clear();
-        self.guards.clear();
-    }
-}
-
-struct LiveListener {
-    kind: ListenerKind,
-    addr: SocketAddr,
-    cancel: CancellationToken,
 }
 
 pub struct Engine {
-    runtime: ArcSwap<Option<Arc<Runtime>>>,
-    dns: Mutex<Arc<DnsEngine>>,
-    mode_override: Mutex<Option<Mode>>,
-    saved: Mutex<HashMap<String, String>>,
-    delays: Mutex<HashMap<String, (Option<u32>, String)>>,
+    active: ArcSwapOption<Active>,
+    state: ArcSwap<StateSnap>,
+    control: tokio::sync::Mutex<Control>,
+    fake: Arc<FakeRegistry>,
     monitor: Arc<Monitor>,
-    events: broadcast::Sender<CoreEvent>,
-    running: AtomicBool,
-    profile: Mutex<String>,
-    yaml: Mutex<String>,
-    listen_override: Mutex<Option<ListenOverride>>,
-    system: Mutex<SystemProxy>,
-    listeners: Mutex<Vec<LiveListener>>,
-    dns_cancel: Mutex<Option<(String, CancellationToken)>>,
-    conn_token: Mutex<CancellationToken>,
-    bg_token: Mutex<CancellationToken>,
+    pub(crate) events: broadcast::Sender<CoreEvent>,
+    pub(crate) probe_slots: Arc<tokio::sync::Semaphore>,
     cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
-    bound: Mutex<ListenSnap>,
 }
 
 impl Engine {
-    pub fn new(data_dir: PathBuf) -> Arc<Self> {
-        let _ = std::fs::create_dir_all(&data_dir);
-        let (events, _) = broadcast::channel(1024);
+    pub async fn new(data_dir: PathBuf) -> Arc<Self> {
+        let (events, _) = broadcast::channel(512);
         let monitor = Arc::new(Monitor::new(events.clone()));
-        let dns = Arc::new(DnsEngine::new(
-            dns::DnsPlan::from_config(&crate::config::DnsConfig::default(), &HashMap::new())
-                .expect("default dns"),
-        ));
-        let mut system = SystemProxy::new(data_dir.clone());
-        if let Err(err) = system.recover_if_needed() {
+        let mut system = SystemProxy::new(data_dir);
+        if let Err(err) = system.disable().await {
             monitor.log(LogLevel::Warning, format!("恢复系统代理失败：{err}"));
         }
+        let initial = StateSnap {
+            revision: 0,
+            generation: 0,
+            running: false,
+            mode: Mode::Rule,
+            profile_name: String::new(),
+            system_proxy: system.state(),
+            traffic: monitor.traffic(),
+            configured_listen: None,
+            active_listen: None,
+            log_level: monitor.level(),
+            warning_count: 0,
+        };
         let engine = Arc::new(Self {
-            runtime: ArcSwap::new(Arc::new(None)),
-            dns: Mutex::new(dns),
-            mode_override: Mutex::new(None),
-            saved: Mutex::new(HashMap::new()),
-            delays: Mutex::new(HashMap::new()),
-            monitor: monitor.clone(),
+            active: ArcSwapOption::empty(),
+            state: ArcSwap::from_pointee(initial),
+            control: tokio::sync::Mutex::new(Control {
+                run: None,
+                listeners: Listeners::default(),
+                system,
+                background: CancellationToken::new(),
+            }),
+            fake: Arc::default(),
+            monitor,
             events,
-            running: AtomicBool::new(false),
-            profile: Mutex::new(String::new()),
-            yaml: Mutex::new(String::new()),
-            listen_override: Mutex::new(None),
-            system: Mutex::new(system),
-            listeners: Mutex::new(Vec::new()),
-            dns_cancel: Mutex::new(None),
-            conn_token: Mutex::new(CancellationToken::new()),
-            bg_token: Mutex::new(CancellationToken::new()),
-            cancels: Arc::new(Mutex::new(HashMap::new())),
-            bound: Mutex::new(ListenSnap::default()),
+            probe_slots: Arc::new(tokio::sync::Semaphore::new(12)),
+            cancels: Arc::default(),
         });
-        let ticker = engine.clone();
-        tokio::spawn(async move { ticker.run_ticker().await });
-        engine.monitor.log(LogLevel::Info, "Malachi 内核已就绪");
+        tokio::spawn(tick(Arc::downgrade(&engine)));
         engine
     }
 
@@ -144,820 +112,611 @@ impl Engine {
         self.events.subscribe()
     }
 
-    pub fn log_warn(&self, message: impl Into<String>) {
-        self.monitor.log(LogLevel::Warning, message);
+    pub fn state(&self) -> StateSnap {
+        let mut state = (**self.state.load()).clone();
+        state.traffic = self.monitor.traffic();
+        state
     }
 
-    pub fn runtime_arc(&self) -> Result<Arc<Runtime>> {
-        self.loaded()
-            .ok_or_else(|| Error::new("尚未加载配置"))
+    pub async fn fetch_subscription(
+        &self,
+        url: &str,
+        user_agent: &str,
+    ) -> Result<(crate::profile::Format, String)> {
+        crate::probes::fetch_subscription(url, user_agent).await
     }
 
-    fn loaded(&self) -> Option<Arc<Runtime>> {
-        self.runtime.load().as_ref().as_ref().cloned()
+    pub fn monitor(&self) -> &Monitor {
+        &self.monitor
     }
 
-    pub fn meta(&self, peer: SocketAddr, inbound_port: u16, network: Network, target: Target) -> Meta {
-        let target = self.restore_fake_ip(target);
-        Meta {
+    pub(crate) fn active(&self) -> Option<Arc<Active>> {
+        self.active.load_full()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.state.load().generation
+    }
+
+    pub fn apply(
+        self: &Arc<Self>,
+        yaml: &str,
+        profile: &str,
+        listen: Option<ListenOverride>,
+    ) -> impl Future<Output = Result<StateSnap>> + Send {
+        self.apply_owned(yaml.to_owned(), profile.to_owned(), listen)
+    }
+
+    pub async fn apply_owned(
+        self: &Arc<Self>,
+        yaml: String,
+        profile: String,
+        listen: Option<ListenOverride>,
+    ) -> Result<StateSnap> {
+        if profile.len() > 256 || profile.chars().any(char::is_control) {
+            return Err(Error::new("配置名称长度或字符无效"));
+        }
+        let mut control = self.control.lock().await;
+        let current = self.active();
+        let saved: HashMap<_, _> = current
+            .as_ref()
+            .filter(|active| active.config.profile == profile)
+            .map(|active| {
+                active
+                    .config
+                    .runtime
+                    .groups
+                    .iter()
+                    .filter(|(_, group)| group.config.kind == GroupKind::Select)
+                    .map(|(name, group)| (name.clone(), group.selected.lock().clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let runtime = tokio::task::spawn_blocking(move || {
+            let mut config = config::parse_config(&yaml)?;
+            if !config.has_listener_setting
+                && listen.as_ref().is_none_or(|item| {
+                    item.http.is_none() && item.socks.is_none() && item.mixed.is_none()
+                })
+            {
+                config.mixed_port = Some(DEFAULT_PORT);
+            }
+            if let Some(listen) = &listen {
+                config::apply_listen_override(&mut config, listen);
+            }
+            if config.allow_lan && config.authentication.is_empty() && config.lan_allowed.is_empty()
+            {
+                config
+                    .warnings
+                    .push("已允许局域网访问，且未设置认证或来源网段限制".into());
+            }
+            config::validate_semantics(&config)?;
+            Runtime::compile(&config, &saved)
+        })
+        .await
+        .map_err(|_| Error::with_kind(ErrorKind::Internal, "配置编译任务中断"))?
+        .map_err(|err| err.as_kind(ErrorKind::ConfigInvalid))?;
+
+        let stage = if control.run.is_some() {
+            Some(control.listeners.stage(&runtime).await?)
+        } else {
+            None
+        };
+        if control.system.enabled() {
+            let target = ProxyTarget::for_runtime(&runtime)?;
+            if let Err(err) = control.system.enable(target).await {
+                self.publish(&control);
+                return Err(err);
+            }
+        }
+
+        let id = current.as_ref().map_or(1, |old| old.config.id + 1);
+        let mode = runtime.config_mode;
+        let config = Arc::new(Generation {
+            id,
+            profile,
+            dns: Arc::new(DnsEngine::new(runtime.dns.clone(), self.fake.clone())),
+            runtime,
+            probes: Probes::default(),
+        });
+        self.monitor.set_level(config.runtime.log_level);
+        self.active.store(Some(Arc::new(Active {
+            config: config.clone(),
+            mode,
+        })));
+        control.background.cancel();
+        if let (Some(stage), Some(run)) = (stage, control.run.clone()) {
+            control
+                .listeners
+                .commit(stage, Arc::downgrade(self), &run)
+                .await;
+            control.background = self.start_probes(config);
+        }
+        Ok(self.publish(&control))
+    }
+
+    pub async fn start(self: &Arc<Self>) -> Result<StateSnap> {
+        let mut control = self.control.lock().await;
+        if control.run.is_some() {
+            return Ok(self.state());
+        }
+        let active = self.require_active()?;
+        let stage = control.listeners.stage(&active.config.runtime).await?;
+        let run = RunScope::new();
+        control
+            .listeners
+            .commit(stage, Arc::downgrade(self), &run)
+            .await;
+        control.run = Some(run);
+        control.background = self.start_probes(active.config.clone());
+        self.monitor.log(LogLevel::Info, "代理已启动");
+        Ok(self.publish(&control))
+    }
+
+    pub async fn stop(&self) -> Result<StateSnap> {
+        let mut control = self.control.lock().await;
+        control.background.cancel();
+        let run = control.run.take();
+        if let Some(run) = &run {
+            run.token.cancel();
+        }
+        control.listeners.stop().await;
+        if let Some(run) = run {
+            run.stop().await;
+        }
+        if let Some(active) = self.active() {
+            active.config.runtime.close_idle_sessions();
+        }
+        let restored = control.system.disable().await;
+        let state = self.publish(&control);
+        if let Err(err) = restored {
+            self.monitor
+                .log(LogLevel::Warning, format!("恢复系统代理失败：{err}"));
+            return Err(err);
+        }
+        Ok(state)
+    }
+
+    pub async fn set_mode(&self, mode: Mode) -> Result<StateSnap> {
+        let control = self.control.lock().await;
+        let active = self.require_active()?;
+        self.active.store(Some(Arc::new(Active {
+            config: active.config.clone(),
+            mode,
+        })));
+        Ok(self.publish(&control))
+    }
+
+    pub async fn select(&self, group: &str, proxy: &str) -> Result<StateSnap> {
+        let control = self.control.lock().await;
+        let active = self.require_active()?;
+        active.config.runtime.select(group, proxy)?;
+        Ok(self.publish(&control))
+    }
+
+    pub fn close_connection(&self, id: u64) -> Result<()> {
+        let token = self
+            .cancels
+            .lock()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Error::with_kind(ErrorKind::NotFound, "连接不存在或已结束"))?;
+        token.cancel();
+        Ok(())
+    }
+
+    pub async fn set_log_level(&self, level: LogLevel) -> StateSnap {
+        let control = self.control.lock().await;
+        self.monitor.set_level(level);
+        self.publish(&control)
+    }
+
+    pub async fn set_system_proxy(&self, enabled: bool) -> Result<StateSnap> {
+        let mut control = self.control.lock().await;
+        let result = if enabled {
+            if control.run.is_none() {
+                return Err(Error::with_kind(
+                    ErrorKind::FailedPrecondition,
+                    "请先启动本机代理",
+                ));
+            }
+            control
+                .system
+                .enable(ProxyTarget::for_runtime(
+                    &self.require_active()?.config.runtime,
+                )?)
+                .await
+        } else {
+            control.system.disable().await
+        };
+        let state = self.publish(&control);
+        result.map(|()| state)
+    }
+
+    pub(crate) fn require_active(&self) -> Result<Arc<Active>> {
+        self.active()
+            .ok_or_else(|| Error::with_kind(ErrorKind::FailedPrecondition, "尚未加载配置"))
+    }
+
+    fn publish(&self, control: &Control) -> StateSnap {
+        let active = self.active();
+        let configured_listen = active
+            .as_ref()
+            .map(|active| listen_view(&active.config.runtime));
+        let running = control.run.is_some();
+        let state = StateSnap {
+            revision: self.state.load().revision + 1,
+            generation: active.as_ref().map_or(0, |active| active.config.id),
+            running,
+            mode: active.as_ref().map_or(Mode::Rule, |active| active.mode),
+            profile_name: active
+                .as_ref()
+                .map_or_else(String::new, |active| active.config.profile.clone()),
+            system_proxy: control.system.state(),
+            traffic: self.monitor.traffic(),
+            configured_listen: configured_listen.clone(),
+            active_listen: configured_listen.filter(|_| running),
+            log_level: self.monitor.level(),
+            warning_count: active
+                .as_ref()
+                .map_or(0, |active| active.config.runtime.warnings.len()),
+        };
+        self.state.store(Arc::new(state.clone()));
+        let _ = self.events.send(CoreEvent::State(state.clone()));
+        state
+    }
+
+    pub fn with_runtime<T>(&self, f: impl FnOnce(Option<(&Runtime, &Probes)>) -> T) -> T {
+        let active = self.active();
+        f(active
+            .as_ref()
+            .map(|active| (&active.config.runtime, &active.config.probes)))
+    }
+
+    pub(crate) fn meta(
+        active: &Active,
+        peer: SocketAddr,
+        inbound_port: u16,
+        network: Network,
+        mut target: Target,
+    ) -> Result<Meta> {
+        if let Host::Ip(ip) = target.host {
+            if let Some(domain) = active.config.dns.restore_fake(ip)? {
+                target.host = Host::Domain(domain);
+            }
+        }
+        if target.port == 0 {
+            return Err(Error::new("目标端口必须大于零"));
+        }
+        Ok(Meta {
             network,
             source_ip: peer.ip(),
             source_port: peer.port(),
             inbound_port,
             target,
-        }
-    }
-
-    fn restore_fake_ip(&self, mut target: Target) -> Target {
-        if let Host::Ip(ip) = &target.host {
-            if let Some(domain) = self.dns.lock().fake_domain(*ip) {
-                target.host = Host::Domain(domain);
-            }
-        }
-        target
-    }
-
-    pub async fn validate(&self, yaml: &str) -> Result<String> {
-        let config = config::parse_config(yaml)?;
-        let _ = Runtime::compile(&config, &self.saved.lock())?;
-        Ok(format!(
-            "配置有效：{} 个节点，{} 个策略组，{} 条规则",
-            config.proxies.len(),
-            config.groups.len(),
-            config.rules.len()
-        ))
-    }
-
-    pub async fn apply(
-        self: &Arc<Self>,
-        yaml: &str,
-        profile: &str,
-        listen: Option<ListenOverride>,
-    ) -> Result<Snapshot> {
-        let mut config = config::parse_config(yaml)?;
-        if let Some(listen) = &listen {
-            config::apply_listen_override(&mut config, listen);
-        }
-        let runtime = Arc::new(Runtime::compile(&config, &self.saved.lock())?);
-        let previous = self.runtime.load_full();
-        self.runtime.store(Arc::new(Some(runtime.clone())));
-        if self.running.load(Ordering::Relaxed) {
-            if let Err(err) = self.rebind(&runtime).await {
-                self.runtime.store(previous);
-                return Err(err);
-            }
-        }
-        self.dns.lock().update(runtime.dns.clone());
-        *self.yaml.lock() = yaml.to_string();
-        *self.profile.lock() = profile.to_string();
-        *self.listen_override.lock() = listen;
-        self.monitor.set_level(runtime.log_level);
-        if self.running.load(Ordering::Relaxed) {
-            self.restart_background(&runtime);
-        }
-        self.monitor.log(
-            LogLevel::Info,
-            format!(
-                "已加载配置 {}：{} 个节点，{} 条规则",
-                if profile.is_empty() { "未命名" } else { profile },
-                runtime.proxy_order.len(),
-                runtime.rules.len()
-            ),
-        );
-        for warning in &runtime.warnings {
-            self.monitor.log(LogLevel::Info, warning.clone());
-        }
-        Ok(self.snapshot())
-    }
-
-    pub async fn start(self: &Arc<Self>) -> Result<Snapshot> {
-        let runtime = self.runtime_arc()?;
-        if runtime.http_port.is_none() && runtime.socks_port.is_none() && runtime.mixed_port.is_none()
-        {
-            bail!("没有监听端口。请设置 HTTP、SOCKS 或混合端口");
-        }
-        if self.running.load(Ordering::Relaxed) {
-            return Ok(self.snapshot());
-        }
-        self.rebind(&runtime).await?;
-        self.running.store(true, Ordering::Relaxed);
-        self.restart_background(&runtime);
-        self.monitor.log(LogLevel::Info, "代理已启动");
-        let _ = self.events.send(CoreEvent::Snapshot(self.snapshot()));
-        Ok(self.snapshot())
-    }
-
-    pub async fn stop(&self) -> Result<Snapshot> {
-        self.running.store(false, Ordering::Relaxed);
-        self.bg_token.lock().cancel();
-        *self.bg_token.lock() = CancellationToken::new();
-        self.conn_token.lock().cancel();
-        *self.conn_token.lock() = CancellationToken::new();
-        for listener in self.listeners.lock().drain(..) {
-            listener.cancel.cancel();
-        }
-        if let Some((_, cancel)) = self.dns_cancel.lock().take() {
-            cancel.cancel();
-        }
-        if self.system.lock().active() {
-            if let Err(err) = self.system.lock().disable() {
-                self.monitor.log(LogLevel::Warning, format!("恢复系统代理失败：{err}"));
-            }
-        }
-        self.monitor.log(LogLevel::Info, "代理已停止");
-        Ok(self.snapshot())
-    }
-
-    pub async fn set_mode(&self, mode: &str) -> Result<Snapshot> {
-        let mode = Mode::parse(mode)?;
-        *self.mode_override.lock() = Some(mode);
-        self.monitor.log(LogLevel::Info, format!("出站模式切换为 {}", mode.as_str()));
-        Ok(self.snapshot())
-    }
-
-    pub async fn select(&self, group: &str, proxy: &str) -> Result<Snapshot> {
-        let runtime = self.runtime_arc()?;
-        runtime.select(group, proxy)?;
-        self.saved.lock().insert(group.to_string(), proxy.to_string());
-        self.monitor
-            .log(LogLevel::Info, format!("策略组 {group} 选择 {proxy}"));
-        Ok(self.snapshot())
-    }
-
-    pub async fn close_connection(&self, id: u64) -> Result<Snapshot> {
-        if let Some(token) = self.cancels.lock().get(&id).cloned() {
-            token.cancel();
-            self.monitor.log(LogLevel::Info, format!("已关闭连接 {id}"));
-        } else {
-            bail!("连接 {id} 不存在或已经结束");
-        }
-        Ok(self.snapshot())
-    }
-
-    pub async fn set_log_level(&self, level: &str) -> Result<Snapshot> {
-        self.monitor.set_level(LogLevel::parse(level)?);
-        Ok(self.snapshot())
-    }
-
-    pub async fn set_system_proxy(&self, enabled: bool) -> Result<Snapshot> {
-        if enabled {
-            if !self.running.load(Ordering::Relaxed) {
-                bail!("请先启动代理，再开启系统代理");
-            }
-            let listen = self.bound.lock().clone();
-            let http = nonzero(listen.mixed_port)
-                .or_else(|| nonzero(listen.http_port))
-                .or_else(|| nonzero(listen.socks_port))
-                .ok_or_else(|| Error::new("没有可用于系统代理的端口"))?;
-            let socks = nonzero(listen.mixed_port)
-                .or_else(|| nonzero(listen.socks_port))
-                .or_else(|| nonzero(listen.http_port))
-                .unwrap_or(http);
-            self.system.lock().enable("127.0.0.1", http, socks)?;
-            self.monitor.log(
-                LogLevel::Info,
-                format!("已开启系统代理，HTTP {http}，SOCKS {socks}"),
-            );
-        } else {
-            self.system.lock().disable()?;
-            self.monitor.log(LogLevel::Info, "已恢复系统代理");
-        }
-        Ok(self.snapshot())
-    }
-
-    pub async fn fetch_subscription(&self, url: &str, user_agent: &str) -> Result<String> {
-        if !url.to_ascii_lowercase().starts_with("https://") {
-            bail!("订阅只接受 HTTPS 地址");
-        }
-        let ua = if user_agent.is_empty() {
-            "Malachi/0.1.0"
-        } else {
-            user_agent
-        };
-        let bytes = timeout(Duration::from_secs(20), https_get(url, ua))
-            .await
-            .map_err(|_| Error::new("下载订阅超时"))??;
-        if bytes.len() > 8 * 1024 * 1024 {
-            bail!("订阅内容超过 8MB");
-        }
-        config::decode_subscription(&bytes)
-    }
-
-    pub async fn test_delay(
-        &self,
-        name: &str,
-        url: &str,
-        timeout_ms: u32,
-    ) -> Result<(Snapshot, Vec<DelaySnap>)> {
-        let runtime = self.runtime_arc()?;
-        let names = if name.is_empty() {
-            runtime.proxy_order.clone()
-        } else if let Some(group) = runtime.groups.get(name) {
-            group.config.proxies.clone()
-        } else if runtime.proxies.contains_key(name) || name == "DIRECT" {
-            vec![name.to_string()]
-        } else {
-            bail!("没有名为 {name} 的节点或策略组");
-        };
-        let url = if url.is_empty() {
-            "http://www.gstatic.com/generate_204"
-        } else {
-            url
-        };
-        let timeout_ms = if timeout_ms == 0 { 5000 } else { timeout_ms };
-        let mut samples = Vec::new();
-        for item in names {
-            if item == "REJECT" {
-                continue;
-            }
-            let sample = self.probe(&runtime, &item, url, timeout_ms, &[]).await;
-            samples.push(sample);
-        }
-        self.refresh_winners(&runtime);
-        Ok((self.snapshot(), samples))
-    }
-
-    pub async fn open_tcp(&self, meta: Meta) -> Result<TcpSession> {
-        let runtime = self.runtime_arc()?;
-        let dns = self.dns.lock().clone();
-        let decision = runtime::choose(&runtime, &dns, self.mode(), &meta).await;
-        let chain = chain_for(&runtime, &decision.proxy);
-        let snap = ConnectionSnap {
-            id: 0,
-            network: meta.network.as_str().into(),
-            source: format!("{}:{}", meta.source_ip, meta.source_port),
-            destination: meta.target.display(),
-            host: meta.target.host_display(),
-            rule: decision.rule.clone(),
-            proxy: decision.proxy.clone(),
-            chain: chain.clone(),
-            upload: 0,
-            download: 0,
-            start_unix_ms: now_ms(),
-            end_unix_ms: 0,
-            active: true,
-        };
-        let (id, traffic) = self.monitor.open(snap);
-        let cancel = self.conn_token.lock().child_token();
-        self.cancels.lock().insert(id, cancel.clone());
-        let remote = if decision.proxy == "REJECT" || matches_reject(&runtime, &decision.proxy) {
-            None
-        } else {
-            let dns = self.dns.lock().clone();
-            let mut stack = Vec::new();
-            match runtime::dial_tcp(&runtime, &dns, &decision.proxy, &meta.target, &mut stack).await {
-                Ok(conn) => Some(conn),
-                Err(err) => {
-                    self.monitor
-                        .log(LogLevel::Warning, format!("{} 连接失败：{err}", meta.target.display()));
-                    self.monitor.close(id);
-                    self.cancels.lock().remove(&id);
-                    return Err(err);
-                }
-            }
-        };
-        if remote.is_none() {
-            self.monitor
-                .log(LogLevel::Info, format!("拒绝 {}，规则 {}", meta.target.display(), decision.rule));
-        } else {
-            self.monitor.log(
-                LogLevel::Info,
-                format!(
-                    "{} {} → {}，规则 {}，经由 {}",
-                    meta.network.as_str(),
-                    meta.target.display(),
-                    chain,
-                    decision.rule,
-                    decision.proxy
-                ),
-            );
-        }
-        Ok(TcpSession {
-            remote,
-            traffic,
-            cancel,
-            _guard: ConnGuard {
-                id,
-                monitor: self.monitor.clone(),
-                cancels: self.cancels.clone(),
-            },
         })
     }
 
-    pub async fn udp_send(&self, hub: &mut UdpHub, meta: Meta, payload: &[u8]) -> Result<()> {
-        let runtime = self.runtime_arc()?;
-        let dns = self.dns.lock().clone();
-        let decision = runtime::choose(&runtime, &dns, self.mode(), &meta).await;
-        if decision.proxy == "REJECT" || matches_reject(&runtime, &decision.proxy) {
-            bail!("UDP 被规则拒绝");
+    pub(crate) async fn open_tcp(
+        &self,
+        active: &Active,
+        scope: &RunScope,
+        meta: &Meta,
+    ) -> Result<TcpSession> {
+        tokio::time::timeout(SETUP_TIMEOUT, self.connect_tcp(active, scope, meta))
+            .await
+            .map_err(|_| Error::with_kind(ErrorKind::Network, "TCP 建连超时"))?
+    }
+
+    async fn connect_tcp(
+        &self,
+        active: &Active,
+        scope: &RunScope,
+        meta: &Meta,
+    ) -> Result<TcpSession> {
+        let config = &active.config;
+        let choice = runtime::choose(&config.runtime, &config.dns, active.mode, meta).await;
+        if choice.unmatched {
+            self.monitor.log(LogLevel::Info, "规则未命中，使用 DIRECT");
         }
-        if !hub.pipes.contains_key(&decision.proxy) {
-            let dns = self.dns.lock().clone();
-            let mut stack = Vec::new();
-            let transport =
-                runtime::dial_udp(&runtime, &dns, &decision.proxy, &mut stack).await?;
-            let chain = chain_for(&runtime, &decision.proxy);
-            let (id, traffic) = self.monitor.open(ConnectionSnap {
-                id: 0,
-                network: "udp".into(),
-                source: format!("{}:{}", meta.source_ip, meta.source_port),
-                destination: meta.target.display(),
-                host: meta.target.host_display(),
-                rule: decision.rule.clone(),
-                proxy: decision.proxy.clone(),
-                chain,
-                upload: 0,
-                download: 0,
-                start_unix_ms: now_ms(),
-                end_unix_ms: 0,
-                active: true,
-            });
-            let cancel = self.conn_token.lock().child_token();
-            self.cancels.lock().insert(id, cancel.clone());
-            let (tx, mut rx) = mpsc::channel::<(Target, Vec<u8>)>(64);
-            let incoming = hub.incoming_tx.clone();
-            let traffic_task = traffic.clone_counts();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        outgoing = rx.recv() => {
-                            let Some((target, bytes)) = outgoing else { break };
-                            traffic_task.add_upload(bytes.len() as u64);
-                            if transport.send_to(&target, &bytes).await.is_err() {
-                                break;
-                            }
-                        }
-                        incoming_packet = transport.recv_from() => {
-                            match incoming_packet {
-                                Ok((target, bytes)) => {
-                                    traffic_task.add_download(bytes.len() as u64);
-                                    if incoming.send((target, bytes)).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
+        let mut routes =
+            runtime::routes(&config.runtime, choice.policy, &meta.target, Network::Tcp).into_iter();
+        let first = routes
+            .next()
+            .ok_or_else(|| Error::new("策略组没有可用节点"))?;
+        let (guard, traffic) = self.open_record(config.id, meta, &choice, first.clone(), scope);
+        let mut last = Error::with_kind(ErrorKind::Network, "没有可用 TCP 出站");
+        let attempts = routes.len() + 1;
+        for chain in std::iter::once(first).chain(routes) {
+            let leaf = chain.last().expect("route has a leaf");
+            if leaf == "REJECT" {
+                self.monitor.reroute(guard.id, chain);
+                return Ok(TcpSession {
+                    remote: None,
+                    traffic,
+                    guard,
+                });
+            }
+            let deadline = attempt_timeout(attempts);
+            let result = tokio::select! {
+                biased;
+                _ = guard.cancel.cancelled() => return Err(Error::new("连接已关闭")),
+                result = tokio::time::timeout(deadline, runtime::dial_tcp_leaf(&config.runtime, &config.dns, leaf, &meta.target)) => result,
+            };
+            match result {
+                Ok(Ok(remote)) => {
+                    self.monitor.reroute(guard.id, chain);
+                    return Ok(TcpSession {
+                        remote: Some(remote),
+                        traffic,
+                        guard,
+                    });
                 }
-            });
-            hub.pipes.insert(decision.proxy.clone(), tx);
-            hub.guards.push(ConnGuard {
+                Ok(Err(err)) => last = err,
+                Err(_) => last = Error::with_kind(ErrorKind::Network, "出站拨号超时"),
+            }
+        }
+        Err(last)
+    }
+
+    fn open_record(
+        &self,
+        generation: u64,
+        meta: &Meta,
+        choice: &runtime::Decision<'_>,
+        chain: Vec<String>,
+        scope: &RunScope,
+    ) -> (ConnectionGuard, TrafficHandle) {
+        let (id, traffic) = self.monitor.open(ConnectionSnap {
+            id: 0,
+            network: meta.network,
+            source: SocketAddr::new(meta.source_ip, meta.source_port).to_string(),
+            destination: meta.target.display(),
+            host: meta.target.host_display(),
+            rule: choice.rule.into(),
+            policy: choice.policy.into(),
+            leaf: chain.last().cloned().unwrap_or_default(),
+            chain,
+            upload: 0,
+            download: 0,
+            start_unix_ms: 0,
+            end_unix_ms: None,
+            generation,
+            revision: 0,
+        });
+        let cancel = scope.token.child_token();
+        self.cancels.lock().insert(id, cancel.clone());
+        (
+            ConnectionGuard {
                 id,
+                cancel,
                 monitor: self.monitor.clone(),
                 cancels: self.cancels.clone(),
-            });
-            let _ = traffic;
-        }
-        let tx = hub.pipes.get(&decision.proxy).expect("udp pipe");
-        tx.send((meta.target, payload.to_vec()))
-            .await
-            .map_err(|_| Error::new("UDP 通道已关闭"))?;
-        Ok(())
-    }
-
-    pub fn snapshot(&self) -> Snapshot {
-        let runtime = self.loaded();
-        let mode = self.mode_name();
-        let delays = self.delays.lock().clone();
-        let (proxies, groups, rules, warnings, has_config) = if let Some(runtime) = runtime.as_ref() {
-            (
-                runtime.proxy_snaps(&delays),
-                runtime.group_snaps(),
-                runtime.rule_snaps(),
-                runtime.warnings.clone(),
-                true,
-            )
-        } else {
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false)
-        };
-        Snapshot {
-            running: self.running.load(Ordering::Relaxed),
-            mode,
-            profile_name: self.profile.lock().clone(),
-            system_proxy: self.system.lock().active(),
-            traffic: self.monitor.traffic(),
-            proxies,
-            groups,
-            rules,
-            connections: self.monitor.connections(),
-            logs: self.monitor.logs(),
-            listen: self.bound.lock().clone(),
-            has_config,
-            warnings,
-            version: VERSION.into(),
-        }
-    }
-
-    fn mode(&self) -> Mode {
-        if let Some(mode) = *self.mode_override.lock() {
-            return mode;
-        }
-        self.loaded()
-            .map(|runtime| runtime.config_mode)
-            .unwrap_or(Mode::Rule)
-    }
-
-    fn mode_name(&self) -> String {
-        self.mode().as_str().to_string()
-    }
-
-    async fn rebind(self: &Arc<Self>, runtime: &Runtime) -> Result<()> {
-        let desired = runtime.listener_specs();
-        if desired.is_empty() {
-            bail!("没有监听端口");
-        }
-        let existing = self.listeners.lock().clone_keys();
-        let mut fresh = Vec::new();
-        for (kind, addr) in &desired {
-            if existing.iter().any(|(k, a)| k == kind && a == addr) {
-                continue;
-            }
-            match TcpListener::bind(*addr).await {
-                Ok(listener) => fresh.push((*kind, listener)),
-                Err(err) => {
-                    bail!("绑定 {} {} 失败：{err}。原配置保持不变", kind.as_str(), addr);
-                }
-            }
-        }
-        let dns_key = if runtime.dns.enable {
-            Some(runtime.dns.listen_label())
-        } else {
-            None
-        };
-        let mut dns_socket = None;
-        let mut dns_tcp = None;
-        if let Some(label) = &dns_key {
-            let current = self.dns_cancel.lock().as_ref().map(|(key, _)| key.clone());
-            if current.as_deref() != Some(label.as_str()) {
-                let addr = format!("{}:{}", runtime.dns.listen_host, runtime.dns.listen_port);
-                match UdpSocket::bind(&addr).await {
-                    Ok(socket) => dns_socket = Some(socket),
-                    Err(err) => bail!("绑定 DNS {addr} 失败：{err}。原配置保持不变"),
-                }
-                match TcpListener::bind(&addr).await {
-                    Ok(listener) => dns_tcp = Some(listener),
-                    Err(err) => bail!("绑定 DNS TCP {addr} 失败：{err}。原配置保持不变"),
-                }
-            }
-        }
-        let engine = self.clone();
-        for (kind, listener) in fresh {
-            let addr = listener.local_addr()?;
-            let cancel = CancellationToken::new();
-            let task_cancel = cancel.clone();
-            let task_engine = engine.clone();
-            tokio::spawn(async move {
-                loop {
-                    let accepted = tokio::select! {
-                        _ = task_cancel.cancelled() => break,
-                        result = listener.accept() => result,
-                    };
-                    let Ok((socket, _)) = accepted else { break };
-                    let port = addr.port();
-                    let engine = task_engine.clone();
-                    tokio::spawn(inbound::handle(kind, socket, engine, port));
-                }
-            });
-            self.listeners.lock().push(LiveListener { kind, addr, cancel });
-        }
-        let desired_set = desired.clone();
-        let mut listeners = self.listeners.lock();
-        listeners.retain(|listener| {
-            let keep = desired_set
-                .iter()
-                .any(|(kind, addr)| *kind == listener.kind && *addr == listener.addr);
-            if !keep {
-                listener.cancel.cancel();
-            }
-            keep
-        });
-        drop(listeners);
-        if dns_key.is_none() {
-            if let Some((_, cancel)) = self.dns_cancel.lock().take() {
-                cancel.cancel();
-            }
-        } else if let (Some(socket), Some(tcp)) = (dns_socket, dns_tcp) {
-            if let Some((_, cancel)) = self.dns_cancel.lock().take() {
-                cancel.cancel();
-            }
-            let cancel = CancellationToken::new();
-            let dns = self.dns.lock().clone();
-            let udp_cancel = cancel.clone();
-            tokio::spawn(async move {
-                dns::serve_udp(Arc::new(socket), dns, udp_cancel).await;
-            });
-            let dns = self.dns.lock().clone();
-            let tcp_cancel = cancel.clone();
-            tokio::spawn(async move {
-                dns::serve_tcp(tcp, dns, tcp_cancel).await;
-            });
-            *self.dns_cancel.lock() = Some((dns_key.unwrap(), cancel));
-        }
-        let mut bound = ListenSnap {
-            http_port: runtime.http_port.unwrap_or(0) as u32,
-            socks_port: runtime.socks_port.unwrap_or(0) as u32,
-            mixed_port: runtime.mixed_port.unwrap_or(0) as u32,
-            allow_lan: runtime.allow_lan,
-            bind: runtime.bind.to_string(),
-            dns_enabled: runtime.dns.enable,
-            dns_listen: if runtime.dns.enable {
-                runtime.dns.listen_label()
-            } else {
-                String::new()
             },
-        };
-        for listener in self.listeners.lock().iter() {
-            let port = listener.addr.port() as u32;
-            match listener.kind {
-                ListenerKind::Http => bound.http_port = port,
-                ListenerKind::Socks => bound.socks_port = port,
-                ListenerKind::Mixed => bound.mixed_port = port,
-            }
-            bound.bind = listener.addr.ip().to_string();
-        }
-        *self.bound.lock() = bound;
-        self.running.store(true, Ordering::Relaxed);
-        Ok(())
-    }
-
-    fn restart_background(self: &Arc<Self>, runtime: &Arc<Runtime>) {
-        self.bg_token.lock().cancel();
-        let token = CancellationToken::new();
-        *self.bg_token.lock() = token.clone();
-        for name in &runtime.group_order {
-            let Some(group) = runtime.groups.get(name) else {
-                continue;
-            };
-            if !matches!(
-                group.config.kind,
-                crate::config::GroupKind::UrlTest | crate::config::GroupKind::Fallback
-            ) {
-                continue;
-            }
-            let engine = self.clone();
-            let runtime = runtime.clone();
-            let group_name = name.clone();
-            let cancel = token.clone();
-            tokio::spawn(async move {
-                engine.group_loop(runtime, group_name, cancel).await;
-            });
-        }
-    }
-
-    async fn group_loop(self: Arc<Self>, runtime: Arc<Runtime>, name: String, cancel: CancellationToken) {
-        loop {
-            let (lazy, used, interval, url, timeout_ms, expected) = {
-                let Some(group) = runtime.groups.get(&name) else {
-                    return;
-                };
-                (
-                    group.config.lazy,
-                    group.used.load(Ordering::Relaxed),
-                    group.config.interval.max(Duration::from_secs(1)),
-                    group.config.url.clone(),
-                    group.config.timeout.as_millis() as u32,
-                    group.config.expected_status.clone(),
-                )
-            };
-            if lazy && !used {
-                tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_millis(300)) => continue,
-                }
-            }
-            let members = runtime
-                .groups
-                .get(&name)
-                .map(|group| group.config.proxies.clone())
-                .unwrap_or_default();
-            for member in members {
-                if member == "REJECT" {
-                    continue;
-                }
-                let _ = self.probe(&runtime, &member, &url, timeout_ms.max(1000), &expected).await;
-            }
-            self.refresh_winners(&runtime);
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(interval) => {}
-            }
-        }
-    }
-
-    async fn probe(
-        &self,
-        runtime: &Runtime,
-        name: &str,
-        url: &str,
-        timeout_ms: u32,
-        expected: &[u16],
-    ) -> DelaySnap {
-        let dns = self.dns.lock().clone();
-        let result = timeout(
-            Duration::from_millis(timeout_ms as u64),
-            probe_once(runtime, &dns, name, url, expected),
+            traffic,
         )
-        .await;
-        let sample = match result {
-            Ok(Ok(ms)) => DelaySnap {
-                name: name.into(),
-                delay_ms: ms,
-                ok: true,
-                error: String::new(),
-            },
-            Ok(Err(err)) => DelaySnap {
-                name: name.into(),
-                delay_ms: 0,
-                ok: false,
-                error: err.message,
-            },
-            Err(_) => DelaySnap {
-                name: name.into(),
-                delay_ms: 0,
-                ok: false,
-                error: "超时".into(),
-            },
-        };
-        self.delays.lock().insert(
-            name.to_string(),
-            (
-                sample.ok.then_some(sample.delay_ms),
-                sample.error.clone(),
-            ),
-        );
-        let _ = self.events.send(CoreEvent::Delay(sample.clone()));
-        sample
     }
 
-    fn refresh_winners(&self, runtime: &Runtime) {
-        let delays = self.delays.lock().clone();
-        for group in runtime.groups.values() {
-            if group.config.kind == crate::config::GroupKind::UrlTest {
-                let mut best: Option<(String, u32)> = None;
-                for member in &group.config.proxies {
-                    if let Some((Some(ms), _)) = delays.get(member) {
-                        if best.as_ref().map(|(_, cur)| *ms < *cur).unwrap_or(true) {
-                            best = Some((member.clone(), *ms));
-                        }
-                    }
+    pub(crate) fn send_udp(
+        self: &Arc<Self>,
+        scope: &RunScope,
+        hub: &mut UdpHub,
+        active: &Arc<Active>,
+        meta: Meta,
+        payload: &[u8],
+    ) {
+        if payload.len() > 65507 {
+            return;
+        }
+        hub.flows.retain(|_, flow| !flow.tx.is_closed());
+        if let Some(flow) = hub.flows.get(&meta.target) {
+            let _ = flow.tx.try_send(payload.to_vec());
+            return;
+        }
+        if hub.flows.len() >= MAX_ASSOCIATION_FLOWS {
+            return;
+        }
+        let Ok(slot) = scope.udp_flows.clone().try_acquire_owned() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel(8);
+        if tx.try_send(payload.to_vec()).is_err() {
+            return;
+        }
+        let key = meta.target.clone();
+        let active = active.clone();
+        let run = scope.clone();
+        let engine = self.clone();
+        let incoming = hub.send_back.clone();
+        let task = scope.tasks.spawn(async move {
+            let _slot = slot;
+            let result = tokio::select! {
+                biased;
+                _ = run.token.cancelled() => return,
+                result = engine.connect_udp(&active, &run, &meta) => result,
+            };
+            match result {
+                Ok((transport, traffic, guard)) => {
+                    pump_udp(transport, traffic, guard, meta.target, rx, incoming).await
                 }
-                if let Some((name, ms)) = best {
-                    let current = group.winner.lock().clone();
-                    let keep = delays.get(&current).and_then(|(ms, _)| *ms).map(|current_ms| {
-                        current_ms <= ms.saturating_add(group.config.tolerance as u32)
-                    });
-                    if current.is_empty() || !keep.unwrap_or(false) {
-                        *group.winner.lock() = name;
-                    }
+                Err(err) => engine
+                    .monitor
+                    .log(LogLevel::Debug, format!("UDP 出站：{err}")),
+            }
+        });
+        hub.flows.insert(key, UdpFlow { tx, task });
+    }
+
+    async fn connect_udp(
+        &self,
+        active: &Active,
+        scope: &RunScope,
+        meta: &Meta,
+    ) -> Result<(UdpTransport, TrafficHandle, ConnectionGuard)> {
+        tokio::time::timeout(SETUP_TIMEOUT, async {
+            let config = &active.config;
+            let choice = runtime::choose(&config.runtime, &config.dns, active.mode, meta).await;
+            if choice.unmatched {
+                self.monitor.log(LogLevel::Info, "UDP 规则未命中，使用 DIRECT");
+            }
+            let mut routes = runtime::routes(&config.runtime, choice.policy, &meta.target, Network::Udp).into_iter();
+            let first = routes.next().ok_or_else(|| Error::new("策略不支持 UDP"))?;
+            let (guard, traffic) = self.open_record(config.id, meta, &choice, first.clone(), scope);
+            let attempts = routes.len() + 1;
+            let mut last = Error::with_kind(ErrorKind::Network, "没有可用 UDP 出站");
+            for chain in std::iter::once(first).chain(routes) {
+                let leaf = chain.last().expect("route has a leaf");
+                if leaf == "REJECT" {
+                    self.monitor.reroute(guard.id, chain);
+                    return Err(Error::new("UDP 被规则拒绝"));
                 }
-            } else if group.config.kind == crate::config::GroupKind::Fallback {
-                let current = group.winner.lock().clone();
-                let current_ok = delays.get(&current).and_then(|(ms, _)| *ms).is_some();
-                if !current_ok {
-                    for member in &group.config.proxies {
-                        if delays.get(member).and_then(|(ms, _)| *ms).is_some() {
-                            *group.winner.lock() = member.clone();
-                            break;
-                        }
+                let result = tokio::select! {
+                    biased;
+                    _ = guard.cancel.cancelled() => return Err(Error::new("连接已关闭")),
+                    result = tokio::time::timeout(attempt_timeout(attempts), runtime::dial_udp_leaf(&config.runtime, &config.dns, leaf, &meta.target)) => result,
+                };
+                match result {
+                    Ok(Ok(transport)) => {
+                        self.monitor.reroute(guard.id, chain);
+                        return Ok((transport, traffic, guard));
                     }
+                    Ok(Err(err)) => last = err,
+                    Err(_) => last = Error::with_kind(ErrorKind::Network, "UDP 出站拨号超时"),
                 }
             }
-        }
-    }
-
-    async fn run_ticker(self: Arc<Self>) {
-        let mut last = self.monitor.totals();
-        let mut last_at = Instant::now();
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let now = self.monitor.totals();
-            let elapsed = last_at.elapsed().as_secs_f64().max(0.2);
-            let up = ((now.0.saturating_sub(last.0)) as f64 / elapsed) as u64;
-            let down = ((now.1.saturating_sub(last.1)) as f64 / elapsed) as u64;
-            self.monitor.note_speed(up, down);
-            last = now;
-            last_at = Instant::now();
-            let _ = self.events.send(CoreEvent::Snapshot(self.snapshot()));
-        }
+            Err(last)
+        }).await.map_err(|_| Error::with_kind(ErrorKind::Network, "UDP 建连超时"))?
     }
 }
 
-async fn probe_once(
-    runtime: &Runtime,
-    dns: &Arc<DnsEngine>,
-    name: &str,
-    url: &str,
-    expected: &[u16],
-) -> Result<u32> {
-    let (host, port, path) = split_host_path(url)?;
-    let target = Target::new(Host::parse(&host), port);
-    let started = Instant::now();
-    let mut stack = Vec::new();
-    let mut conn = runtime::dial_tcp(runtime, dns, name, &target, &mut stack).await?;
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Malachi\r\nConnection: close\r\n\r\n"
-    );
-    conn.write_all(request.as_bytes()).await?;
-    let response = read_http_response(&mut conn, false).await?;
-    if !expected.is_empty() && !expected.contains(&response.status) {
-        bail!("HTTP {}", response.status);
-    }
-    if expected.is_empty() && !(200..400).contains(&response.status) {
-        bail!("HTTP {}", response.status);
-    }
-    Ok(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32)
-}
-
-fn matches_reject(runtime: &Runtime, name: &str) -> bool {
-    if name == "REJECT" {
-        return true;
-    }
-    if let Some(group) = runtime.groups.get(name) {
-        if group.config.kind == crate::config::GroupKind::Select {
-            return group.selected.lock().as_str() == "REJECT";
-        }
-    }
-    false
-}
-
-fn nonzero(port: u32) -> Option<u16> {
-    if port == 0 {
-        None
+fn attempt_timeout(attempts: usize) -> Duration {
+    if attempts > 1 {
+        Duration::from_secs(4)
     } else {
-        Some(port as u16)
+        Duration::from_secs(15)
     }
 }
 
-async fn https_get(url: &str, ua: &str) -> Result<Vec<u8>> {
-    let mut current = url.to_string();
-    for _ in 0..4 {
-        let parsed = url::Url::parse(&current).map_err(|err| Error::new(err.to_string()))?;
-        if parsed.scheme() != "https" {
-            bail!("订阅跳转到了非 HTTPS 地址");
-        }
-        let host = parsed.host_str().unwrap_or("").to_string();
-        let port = parsed.port().unwrap_or(443);
-        let mut path = parsed.path().to_string();
-        if path.is_empty() {
-            path = "/".into();
-        }
-        if let Some(query) = parsed.query() {
-            path.push('?');
-            path.push_str(query);
-        }
-        let addr = tlsutil::resolve_socket(&host, port, false).await?;
-        let tcp = tokio::net::TcpStream::connect(addr).await?;
-        let connector = tokio_rustls::TlsConnector::from(client_config(false, &[])?);
-        let mut tls = connector
-            .connect(server_name(&host)?, tcp)
-            .await
-            .map_err(|err| Error::new(format!("订阅 TLS 失败：{err}")))?;
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {ua}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+fn listen_view(runtime: &Runtime) -> ListenSnap {
+    ListenSnap {
+        http_port: runtime.http_port.unwrap_or(0),
+        socks_port: runtime.socks_port.unwrap_or(0),
+        mixed_port: runtime.mixed_port.unwrap_or(0),
+        allow_lan: runtime.allow_lan,
+        bind: runtime.bind.to_string(),
+        dns_listen: runtime.dns.enable.then(|| runtime.dns.listen.to_string()),
+    }
+}
+
+async fn tick(engine: Weak<Engine>) {
+    let mut old = (0, 0);
+    let mut last_at = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Some(engine) = engine.upgrade() else {
+            return;
+        };
+        let current = engine.monitor.traffic();
+        let elapsed = last_at.elapsed().as_secs_f64();
+        engine.monitor.note_speed(
+            (current.upload_total.saturating_sub(old.0) as f64 / elapsed) as u64,
+            (current.download_total.saturating_sub(old.1) as f64 / elapsed) as u64,
         );
-        use tokio::io::AsyncWriteExt;
-        tls.write_all(request.as_bytes()).await?;
-        let response = read_http_response(&mut tls, true).await?;
-        if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
-            let location = response
-                .headers
-                .iter()
-                .find(|(name, _)| name == "location")
-                .map(|(_, value)| value.clone())
-                .ok_or_else(|| Error::new("订阅重定向缺少 Location"))?;
-            current = parsed
-                .join(&location)
-                .map_err(|_| Error::new("无法解析订阅重定向"))?
-                .to_string();
-            continue;
-        }
-        if !(200..300).contains(&response.status) {
-            bail!("订阅服务器返回 HTTP {}", response.status);
-        }
-        return Ok(response.body);
-    }
-    bail!("订阅重定向次数过多")
-}
-
-trait ListenerKeys {
-    fn clone_keys(&self) -> Vec<(ListenerKind, SocketAddr)>;
-}
-
-impl ListenerKeys for Vec<LiveListener> {
-    fn clone_keys(&self) -> Vec<(ListenerKind, SocketAddr)> {
-        self.iter().map(|item| (item.kind, item.addr)).collect()
+        old = (current.upload_total, current.download_total);
+        last_at = Instant::now();
     }
 }
 
-impl TrafficHandle {
-    fn clone_counts(&self) -> TrafficHandle {
-        TrafficHandle {
-            upload: self.upload.clone(),
-            download: self.download.clone(),
-            global_up: self.global_up.clone(),
-            global_down: self.global_down.clone(),
+pub(crate) struct TcpSession {
+    pub remote: Option<Conn>,
+    pub traffic: TrafficHandle,
+    pub guard: ConnectionGuard,
+}
+
+pub(crate) struct ConnectionGuard {
+    id: u64,
+    pub cancel: CancellationToken,
+    monitor: Arc<Monitor>,
+    cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.cancels.lock().remove(&self.id);
+        self.monitor.close(self.id);
+    }
+}
+
+pub(crate) struct UdpHub {
+    flows: HashMap<Target, UdpFlow>,
+    pub received: mpsc::Receiver<(Target, Vec<u8>)>,
+    send_back: mpsc::Sender<(Target, Vec<u8>)>,
+}
+
+impl UdpHub {
+    pub fn new() -> Self {
+        let (send_back, received) = mpsc::channel(16);
+        Self {
+            flows: HashMap::new(),
+            received,
+            send_back,
         }
+    }
+}
+
+struct UdpFlow {
+    tx: mpsc::Sender<Vec<u8>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for UdpFlow {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn pump_udp(
+    transport: UdpTransport,
+    traffic: TrafficHandle,
+    guard: ConnectionGuard,
+    target: Target,
+    mut outgoing: mpsc::Receiver<Vec<u8>>,
+    incoming: mpsc::Sender<(Target, Vec<u8>)>,
+) {
+    let idle_at = Mutex::new(Instant::now());
+    let upload = async {
+        while let Some(bytes) = outgoing.recv().await {
+            if transport.send_to(&target, &bytes).await.is_err() {
+                break;
+            }
+            traffic.add_upload(bytes.len() as u64);
+            *idle_at.lock() = Instant::now();
+        }
+    };
+    let download = async {
+        while let Ok((peer, bytes)) = transport.recv_from().await {
+            traffic.add_download(bytes.len() as u64);
+            *idle_at.lock() = Instant::now();
+            if let Err(mpsc::error::TrySendError::Closed(_)) = incoming.try_send((peer, bytes)) {
+                break;
+            }
+        }
+    };
+    let idle = async {
+        loop {
+            let elapsed = idle_at.lock().elapsed();
+            if elapsed >= UDP_IDLE {
+                break;
+            }
+            tokio::time::sleep(UDP_IDLE - elapsed).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = guard.cancel.cancelled() => {},
+        _ = upload => {},
+        _ = download => {},
+        _ = idle => {},
     }
 }

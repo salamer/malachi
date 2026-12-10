@@ -2,25 +2,28 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes_gcm::{
-    aead::{Aead, Payload},
     Aes128Gcm, Aes256Gcm, Nonce,
+    aead::{Aead, Payload},
 };
 use base64::Engine;
 use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
 use md5::{Digest, Md5};
 use parking_lot::Mutex;
-use rand::RngCore;
 use sha1::Sha1;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, ReadHalf, WriteHalf,
+};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
 
-use crate::addr::{self, socks_addr, Target};
+use crate::addr::{self, Target, socks_addr};
 use crate::outbound::Conn;
-use crate::{bail, Error, Result};
+use crate::{Error, Result, bail};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SsMethod {
@@ -113,46 +116,79 @@ fn inc_nonce(nonce: &mut [u8; 12]) {
 }
 
 fn seal(method: SsMethod, key: &[u8], nonce: &[u8; 12], plain: &[u8]) -> Result<Vec<u8>> {
-    let nonce = Nonce::from_slice(nonce);
+    let nonce = &Nonce::from(*nonce);
     let result = match method {
-        SsMethod::Aes128Gcm | SsMethod::Aes128_2022 => {
-            Aes128Gcm::new_from_slice(key)
-                .map_err(|err| Error::new(err.to_string()))?
-                .encrypt(nonce, Payload { msg: plain, aad: b"" })
-        }
-        SsMethod::Aes256Gcm | SsMethod::Aes256_2022 => {
-            Aes256Gcm::new_from_slice(key)
-                .map_err(|err| Error::new(err.to_string()))?
-                .encrypt(nonce, Payload { msg: plain, aad: b"" })
-        }
+        SsMethod::Aes128Gcm | SsMethod::Aes128_2022 => Aes128Gcm::new_from_slice(key)
+            .map_err(|err| Error::new(err.to_string()))?
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plain,
+                    aad: b"",
+                },
+            ),
+        SsMethod::Aes256Gcm | SsMethod::Aes256_2022 => Aes256Gcm::new_from_slice(key)
+            .map_err(|err| Error::new(err.to_string()))?
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plain,
+                    aad: b"",
+                },
+            ),
         SsMethod::ChaCha20 => ChaCha20Poly1305::new_from_slice(key)
             .map_err(|err| Error::new(err.to_string()))?
-            .encrypt(nonce, Payload { msg: plain, aad: b"" }),
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plain,
+                    aad: b"",
+                },
+            ),
     };
     result.map_err(|_| Error::new("Shadowsocks 加密失败"))
 }
 
 fn open(method: SsMethod, key: &[u8], nonce: &[u8; 12], cipher: &[u8]) -> Result<Vec<u8>> {
-    let nonce = Nonce::from_slice(nonce);
+    let nonce = &Nonce::from(*nonce);
     let result = match method {
         SsMethod::Aes128Gcm | SsMethod::Aes128_2022 => Aes128Gcm::new_from_slice(key)
             .map_err(|err| Error::new(err.to_string()))?
-            .decrypt(nonce, Payload { msg: cipher, aad: b"" }),
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: cipher,
+                    aad: b"",
+                },
+            ),
         SsMethod::Aes256Gcm | SsMethod::Aes256_2022 => Aes256Gcm::new_from_slice(key)
             .map_err(|err| Error::new(err.to_string()))?
-            .decrypt(nonce, Payload { msg: cipher, aad: b"" }),
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: cipher,
+                    aad: b"",
+                },
+            ),
         SsMethod::ChaCha20 => ChaCha20Poly1305::new_from_slice(key)
             .map_err(|err| Error::new(err.to_string()))?
-            .decrypt(nonce, Payload { msg: cipher, aad: b"" }),
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: cipher,
+                    aad: b"",
+                },
+            ),
     };
     result.map_err(|_| Error::new("Shadowsocks 解密失败"))
 }
 
 fn aes_block(key: &[u8], block: &[u8; 16], encrypt: bool) -> Result<[u8; 16]> {
-    let mut out = aes::cipher::generic_array::GenericArray::clone_from_slice(block);
+    let mut out = aes::cipher::Block::<aes::Aes128>::from(*block);
     match key.len() {
         16 => {
-            let cipher = aes::Aes128::new_from_slice(key).map_err(|err| Error::new(err.to_string()))?;
+            let cipher =
+                aes::Aes128::new_from_slice(key).map_err(|err| Error::new(err.to_string()))?;
             if encrypt {
                 cipher.encrypt_block(&mut out);
             } else {
@@ -160,7 +196,8 @@ fn aes_block(key: &[u8], block: &[u8; 16], encrypt: bool) -> Result<[u8; 16]> {
             }
         }
         32 => {
-            let cipher = aes::Aes256::new_from_slice(key).map_err(|err| Error::new(err.to_string()))?;
+            let cipher =
+                aes::Aes256::new_from_slice(key).map_err(|err| Error::new(err.to_string()))?;
             if encrypt {
                 cipher.encrypt_block(&mut out);
             } else {
@@ -190,13 +227,13 @@ fn check_time(stamp: u64) -> Result<()> {
 }
 
 pub async fn connect_tcp(
-    mut tcp: TcpStream,
+    tcp: TcpStream,
     method: SsMethod,
     key: Vec<u8>,
     target: &Target,
 ) -> Result<Conn> {
     tcp.set_nodelay(true).ok();
-    let (mut reader, mut writer) = tcp.into_split();
+    let (reader, mut writer) = tcp.into_split();
     let request_salt = random_bytes(method.key_len());
     let write_key = if method.is_2022() {
         subkey_2022(&key, &request_salt)
@@ -223,84 +260,105 @@ pub async fn connect_tcp(
     }
     writer.write_all(&preface).await?;
 
-    let response_salt = read_exact_n(&mut reader, method.key_len()).await?;
-    let read_key = if method.is_2022() {
-        subkey_2022(&key, &response_salt)
-    } else {
-        subkey_2017(&key, &response_salt)
-    };
-    let mut read_nonce = [0u8; 12];
-    let mut initial = Vec::new();
-    if method.is_2022() {
-        let header_len = 1 + 8 + method.key_len() + 2;
-        let header_ct = read_exact_n(&mut reader, header_len + 16).await?;
-        let header = open(method, &read_key, &read_nonce, &header_ct)?;
-        inc_nonce(&mut read_nonce);
-        if header.first().copied() != Some(1) {
-            bail!("Shadowsocks 2022 响应类型不正确");
-        }
-        let stamp = u64::from_be_bytes(header[1..9].try_into().unwrap());
-        check_time(stamp)?;
-        if header[9..9 + method.key_len()] != request_salt[..] {
-            bail!("Shadowsocks 2022 响应没有绑定请求 salt");
-        }
-        let payload_len =
-            u16::from_be_bytes(header[9 + method.key_len()..].try_into().unwrap()) as usize;
-        let payload_ct = read_exact_n(&mut reader, payload_len + 16).await?;
-        initial = open(method, &read_key, &read_nonce, &payload_ct)?;
-        inc_nonce(&mut read_nonce);
-    }
-
-    let (app, crypt) = tokio::io::duplex(128 * 1024);
-    if !initial.is_empty() {
-        let mut crypt_for_seed = crypt;
-        crypt_for_seed.write_all(&initial).await?;
-        spawn_chunks(
+    let (app, crypt) = tokio::io::duplex(64 * 1024);
+    let max_chunk = if method.is_2022() { 0xFFFF } else { 0x3FFF };
+    let pump = tokio::spawn(async move {
+        let (mut plain_r, mut plain_w) = tokio::io::split(crypt);
+        let upload = encrypt_loop(
             method,
-            reader,
             writer,
-            read_key,
             write_key,
-            read_nonce,
             write_nonce,
-            crypt_for_seed,
+            &mut plain_r,
+            max_chunk,
         );
-    } else {
-        spawn_chunks(
-            method,
-            reader,
-            writer,
-            read_key,
-            write_key,
-            read_nonce,
-            write_nonce,
-            crypt,
-        );
-    }
-    Ok(Box::new(app))
+        let download = open_response(method, reader, &key, &request_salt, &mut plain_w, max_chunk);
+        let _ = tokio::try_join!(upload, download);
+    });
+    Ok(Box::new(SsStream { inner: app, pump }))
 }
 
-fn spawn_chunks(
+struct SsStream {
+    inner: DuplexStream,
+    pump: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SsStream {
+    fn drop(&mut self) {
+        self.pump.abort();
+    }
+}
+
+impl AsyncRead for SsStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SsStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn open_response(
     method: SsMethod,
-    reader: OwnedReadHalf,
-    writer: OwnedWriteHalf,
-    read_key: Vec<u8>,
-    write_key: Vec<u8>,
-    read_nonce: [u8; 12],
-    write_nonce: [u8; 12],
-    crypt: tokio::io::DuplexStream,
-) {
-    let max_chunk = if method.is_2022() { 0xFFFF } else { 0x3FFF };
-    tokio::spawn(async move {
-        let (mut plain_r, mut plain_w) = tokio::io::split(crypt);
-        let upload = async {
-            encrypt_loop(method, writer, write_key, write_nonce, &mut plain_r, max_chunk).await
-        };
-        let download = async {
-            decrypt_loop(method, reader, read_key, read_nonce, &mut plain_w, max_chunk).await
-        };
-        let _ = tokio::join!(upload, download);
-    });
+    mut reader: OwnedReadHalf,
+    key: &[u8],
+    request_salt: &[u8],
+    plain: &mut WriteHalf<DuplexStream>,
+    max_chunk: usize,
+) -> Result<()> {
+    // Most servers send their salt only after the destination sends data.
+    let response_salt = read_exact_n(&mut reader, method.key_len()).await?;
+    let read_key = if method.is_2022() {
+        subkey_2022(key, &response_salt)
+    } else {
+        subkey_2017(key, &response_salt)
+    };
+    let mut nonce = [0; 12];
+    if method.is_2022() {
+        let header_ct = read_exact_n(&mut reader, 1 + 8 + method.key_len() + 2 + 16).await?;
+        let header = open(method, &read_key, &nonce, &header_ct)?;
+        inc_nonce(&mut nonce);
+        if header[0] != 1 {
+            bail!("Shadowsocks 2022 响应类型不正确");
+        }
+        check_time(u64::from_be_bytes(
+            header[1..9].try_into().expect("timestamp field"),
+        ))?;
+        if &header[9..9 + method.key_len()] != request_salt {
+            bail!("Shadowsocks 2022 响应没有绑定请求 salt");
+        }
+        let length = u16::from_be_bytes(
+            header[9 + method.key_len()..]
+                .try_into()
+                .expect("length field"),
+        );
+        let payload_ct = read_exact_n(&mut reader, usize::from(length) + 16).await?;
+        let initial = open(method, &read_key, &nonce, &payload_ct)?;
+        inc_nonce(&mut nonce);
+        plain.write_all(&initial).await?;
+    }
+    decrypt_loop(method, reader, read_key, nonce, plain, max_chunk).await?;
+    plain.shutdown().await?;
+    Ok(())
 }
 
 async fn encrypt_loop(
@@ -360,7 +418,12 @@ async fn decrypt_loop(
     }
 }
 
-fn seal_chunk(method: SsMethod, key: &[u8], nonce: &mut [u8; 12], payload: &[u8]) -> Result<Vec<u8>> {
+fn seal_chunk(
+    method: SsMethod,
+    key: &[u8],
+    nonce: &mut [u8; 12],
+    payload: &[u8],
+) -> Result<Vec<u8>> {
     let len = (payload.len() as u16).to_be_bytes();
     let mut out = seal(method, key, nonce, &len)?;
     inc_nonce(nonce);
@@ -382,18 +445,17 @@ async fn read_exact_n<R: AsyncReadExt + Unpin>(reader: &mut R, len: usize) -> Re
 
 fn random_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::fill(&mut buf);
     buf
 }
 
 pub struct SsUdp {
     socket: UdpSocket,
-    server: SocketAddr,
     method: SsMethod,
     key: Vec<u8>,
     session_id: [u8; 8],
     packet_id: AtomicU64,
-    server_session: Mutex<Option<[u8; 8]>>,
+    received_packets: Mutex<lru::LruCache<[u8; 8], PacketWindow>>,
 }
 
 impl SsUdp {
@@ -404,16 +466,18 @@ impl SsUdp {
             "[::]:0"
         })
         .await?;
+        socket.connect(server).await?;
         let mut session_id = [0u8; 8];
-        rand::thread_rng().fill_bytes(&mut session_id);
+        rand::fill(&mut session_id);
         Ok(Self {
             socket,
-            server,
             method,
             key,
             session_id,
             packet_id: AtomicU64::new(0),
-            server_session: Mutex::new(None),
+            received_packets: Mutex::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(8).unwrap(),
+            )),
         })
     }
 
@@ -423,17 +487,22 @@ impl SsUdp {
         } else {
             seal_udp_2017(self.method, &self.key, target, payload)?
         };
-        self.socket.send_to(&packet, self.server).await?;
+        self.socket.send(&packet).await?;
         Ok(())
     }
 
     pub async fn recv_from(&self) -> Result<(Target, Vec<u8>)> {
         let mut buf = vec![0u8; 65535];
-        let (n, _) = self.socket.recv_from(&mut buf).await?;
-        if self.method.is_2022() {
-            self.open_2022(&buf[..n])
-        } else {
-            open_udp_2017(self.method, &self.key, &buf[..n])
+        loop {
+            let n = self.socket.recv(&mut buf).await?;
+            let result = if self.method.is_2022() {
+                self.open_2022(&buf[..n])
+            } else {
+                open_udp_2017(self.method, &self.key, &buf[..n])
+            };
+            if result.is_ok() {
+                return result;
+            }
         }
     }
 
@@ -465,7 +534,6 @@ impl SsUdp {
         let header = aes_block(&self.key, &header, false)?;
         let mut session_id = [0u8; 8];
         session_id.copy_from_slice(&header[..8]);
-        *self.server_session.lock() = Some(session_id);
         let session_key = subkey_2022(&self.key, &session_id);
         let mut nonce = [0u8; 12];
         nonce.copy_from_slice(&header[4..16]);
@@ -487,7 +555,41 @@ impl SsUdp {
             bail!("Shadowsocks 2022 UDP 填充无效");
         }
         let (target, n) = addr::parse_socks_addr(&body[rest..])?;
+        let packet_id = u64::from_be_bytes(header[8..].try_into().expect("packet id field"));
+        let mut windows = self.received_packets.lock();
+        if !windows
+            .get_or_insert_mut(session_id, PacketWindow::default)
+            .accept(packet_id)
+        {
+            bail!("Shadowsocks 2022 UDP 数据报已收到或过旧");
+        }
         Ok((target, body[rest + n..].to_vec()))
+    }
+}
+
+#[derive(Default)]
+struct PacketWindow {
+    highest: u64,
+    received: u128,
+}
+
+impl PacketWindow {
+    fn accept(&mut self, id: u64) -> bool {
+        if id > self.highest {
+            let n = id - self.highest;
+            self.highest = id;
+            self.received = if n >= 128 { 0 } else { self.received << n };
+        }
+        let offset = self.highest - id;
+        if offset >= 128 {
+            return false;
+        }
+        let bit = 1u128 << offset;
+        if self.received & bit != 0 {
+            return false;
+        }
+        self.received |= bit;
+        true
     }
 }
 
@@ -532,10 +634,19 @@ mod tests {
     #[test]
     fn ss2022_udp_roundtrip() {
         let method = SsMethod::Aes128_2022;
-        let key = prepare_key(method, &base64::engine::general_purpose::STANDARD.encode([7u8; 16])).unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let key = prepare_key(
+            method,
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 16]),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
-            let socket = SsUdp::bind("127.0.0.1:1".parse().unwrap(), method, key.clone()).await.unwrap();
+            let socket = SsUdp::bind("127.0.0.1:1".parse().unwrap(), method, key.clone())
+                .await
+                .unwrap();
             let target = Target::new(Host::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)), 9);
             let packet = socket.seal_2022(&target, b"abc").unwrap();
             let header = aes_block(&key, packet[..16].try_into().unwrap(), false).unwrap();

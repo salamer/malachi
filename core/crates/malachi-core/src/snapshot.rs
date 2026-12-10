@@ -1,20 +1,12 @@
-#[derive(Clone, Debug)]
+use crate::config::{LogLevel, Mode};
+
+#[derive(Clone, Debug, Default)]
 pub struct TrafficSnap {
     pub upload_total: u64,
     pub download_total: u64,
     pub upload_speed: u64,
     pub download_speed: u64,
-}
-
-impl Default for TrafficSnap {
-    fn default() -> Self {
-        Self {
-            upload_total: 0,
-            download_total: 0,
-            upload_speed: 0,
-            download_speed: 0,
-        }
-    }
+    pub rate_sample_id: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -22,9 +14,9 @@ pub struct ProxySnap {
     pub name: String,
     pub kind: String,
     pub server: String,
-    pub port: u32,
-    pub delay_ms: u32,
-    pub has_delay: bool,
+    pub port: u16,
+    pub delay_ms: Option<u32>,
+    pub delay_sample_id: Option<u64>,
     pub error: String,
     pub udp: bool,
 }
@@ -34,7 +26,7 @@ pub struct GroupSnap {
     pub name: String,
     pub kind: String,
     pub now: String,
-    pub proxies: Vec<String>,
+    pub member_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -48,83 +40,77 @@ pub struct RuleSnap {
 #[derive(Clone, Debug)]
 pub struct ConnectionSnap {
     pub id: u64,
-    pub network: String,
+    pub network: crate::addr::Network,
     pub source: String,
     pub destination: String,
     pub host: String,
     pub rule: String,
-    pub proxy: String,
-    pub chain: String,
+    pub policy: String,
+    pub leaf: String,
+    pub chain: Vec<String>,
     pub upload: u64,
     pub download: u64,
     pub start_unix_ms: i64,
-    pub end_unix_ms: i64,
-    pub active: bool,
+    pub end_unix_ms: Option<i64>,
+    pub generation: u64,
+    pub revision: u64,
 }
 
 #[derive(Clone, Debug)]
 pub struct LogSnap {
     pub id: u64,
     pub unix_ms: i64,
-    pub level: String,
+    pub level: LogLevel,
     pub message: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct ListenSnap {
-    pub http_port: u32,
-    pub socks_port: u32,
-    pub mixed_port: u32,
+    pub http_port: u16,
+    pub socks_port: u16,
+    pub mixed_port: u16,
     pub allow_lan: bool,
     pub bind: String,
-    pub dns_enabled: bool,
-    pub dns_listen: String,
-}
-
-impl Default for ListenSnap {
-    fn default() -> Self {
-        Self {
-            http_port: 0,
-            socks_port: 0,
-            mixed_port: 0,
-            allow_lan: false,
-            bind: "127.0.0.1".into(),
-            dns_enabled: false,
-            dns_listen: String::new(),
-        }
-    }
+    pub dns_listen: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct DelaySnap {
     pub name: String,
-    pub delay_ms: u32,
-    pub ok: bool,
+    pub sample_id: u64,
+    pub delay_ms: Option<u32>,
     pub error: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemProxyState {
+    Unsupported,
+    Off,
+    Enabled,
+    RestorePending,
+}
+
 #[derive(Clone, Debug)]
-pub struct Snapshot {
+pub struct StateSnap {
+    pub revision: u64,
+    pub generation: u64,
     pub running: bool,
-    pub mode: String,
+    pub mode: Mode,
     pub profile_name: String,
-    pub system_proxy: bool,
+    pub system_proxy: SystemProxyState,
     pub traffic: TrafficSnap,
-    pub proxies: Vec<ProxySnap>,
-    pub groups: Vec<GroupSnap>,
-    pub rules: Vec<RuleSnap>,
-    pub connections: Vec<ConnectionSnap>,
-    pub logs: Vec<LogSnap>,
-    pub listen: ListenSnap,
-    pub has_config: bool,
-    pub warnings: Vec<String>,
-    pub version: String,
+    pub configured_listen: Option<ListenSnap>,
+    pub active_listen: Option<ListenSnap>,
+    pub log_level: LogLevel,
+    pub warning_count: usize,
 }
 
 #[derive(Clone, Debug)]
 pub enum CoreEvent {
     Log(LogSnap),
     Connection(ConnectionSnap),
-    Delay(DelaySnap),
-    Snapshot(Snapshot),
+    Delay { generation: u64, sample: DelaySnap },
+    GroupsChanged(u64),
+    State(StateSnap),
+    Traffic(TrafficSnap),
 }

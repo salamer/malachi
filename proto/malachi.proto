@@ -1,130 +1,192 @@
 syntax = "proto3";
 
-package malachi.v1;
-
-// Swift submits ClientMessage and returns immediately.
-// Rust later emits ServerMessage with the same request_id.
-// request_id 0 is reserved for unsolicited events.
-
-message ClientMessage {
-  uint64 request_id = 1;
-  oneof body {
-    ValidateRequest validate = 10;
-    ApplyRequest apply = 11;
-    Empty start = 12;
-    Empty stop = 13;
-    SetModeRequest set_mode = 14;
-    SelectRequest select = 15;
-    TestDelayRequest test_delay = 16;
-    CloseConnectionRequest close_connection = 17;
-    SetSystemProxyRequest set_system_proxy = 18;
-    Empty get_snapshot = 19;
-    FetchSubscriptionRequest fetch_subscription = 20;
-    SetLogLevelRequest set_log_level = 21;
-  }
-}
+package malachi.v2;
 
 message Empty {}
 
-message ValidateRequest {
-  string yaml = 1;
+message ClientMessage {
+  uint64 request_id = 1;
+  uint32 protocol_major = 2;
+  optional uint64 if_generation = 3;
+  oneof body {
+    Empty hello = 10;
+    InspectRequest inspect = 11;
+    ApplyRequest apply = 12;
+    Empty start = 13;
+    Empty stop = 14;
+    ModeRequest set_mode = 15;
+    SelectRequest select = 16;
+    ProbeRequest test_delay = 17;
+    CloseConnectionRequest close_connection = 18;
+    SystemProxyRequest set_system_proxy = 19;
+    Empty get_state = 20;
+    FetchRequest fetch_subscription = 21;
+    LogLevelRequest set_log_level = 22;
+    PageRequest get_page = 23;
+    EventFilter set_events = 24;
+  }
+}
+
+message Hello {
+  uint32 protocol_major = 1;
+  string core_version = 2;
+  uint32 max_request_bytes = 3;
+  uint32 max_pending = 4;
+  uint32 max_page_size = 5;
+  uint32 max_batch_items = 6;
+  uint32 max_profile_bytes = 7;
+  bool system_proxy_supported = 8;
+}
+
+enum Mode {
+  MODE_UNSPECIFIED = 0;
+  MODE_RULE = 1;
+  MODE_GLOBAL = 2;
+  MODE_DIRECT = 3;
+}
+
+enum LogLevel {
+  LOG_LEVEL_UNSPECIFIED = 0;
+  LOG_LEVEL_DEBUG = 1;
+  LOG_LEVEL_INFO = 2;
+  LOG_LEVEL_WARNING = 3;
+  LOG_LEVEL_ERROR = 4;
+  LOG_LEVEL_SILENT = 5;
+}
+
+enum ProfileFormat {
+  PROFILE_FORMAT_AUTO = 0;
+  PROFILE_FORMAT_CLASH_YAML = 1;
+  PROFILE_FORMAT_SURGE = 2;
+}
+
+message InspectRequest {
+  string text = 1;
+  ProfileFormat format = 2;
+  bool surge_nodes_only = 3;
+}
+
+message InspectResult {
+  ProfileFormat format = 1;
+  // True when the source or explicitly converted YAML compiled successfully.
+  bool applicable = 2;
+  repeated Diagnostic diagnostics = 3;
+  optional string yaml = 4;
+  uint32 proxy_count = 5;
+  uint32 group_count = 6;
+  uint32 rule_count = 7;
+}
+
+message Diagnostic {
+  enum Severity {
+    SEVERITY_UNSPECIFIED = 0;
+    SEVERITY_WARNING = 1;
+    SEVERITY_ERROR = 2;
+  }
+  Severity severity = 1;
+  string code = 2;
+  string path = 3;
+  optional uint32 line = 4;
+  string message = 5;
 }
 
 message ApplyRequest {
   string yaml = 1;
   string profile_name = 2;
-  bool has_listen = 3;
-  ListenOverride listen = 4;
+  ListenOverride listen = 3;
 }
 
 message ListenOverride {
-  bool set_http = 1;
-  uint32 http_port = 2;
-  bool set_socks = 3;
-  uint32 socks_port = 4;
-  bool set_mixed = 5;
-  uint32 mixed_port = 6;
-  bool set_allow_lan = 7;
-  bool allow_lan = 8;
+  // Absent uses YAML. Zero disables the port.
+  optional uint32 http_port = 1;
+  optional uint32 socks_port = 2;
+  optional uint32 mixed_port = 3;
+  optional bool allow_lan = 4;
 }
 
-message SetModeRequest {
-  string mode = 1;
-}
-
-message SelectRequest {
-  string group = 1;
-  string proxy = 2;
-}
-
-message TestDelayRequest {
-  string name = 1;
+message ModeRequest { Mode mode = 1; }
+message SelectRequest { string group = 1; string proxy = 2; }
+message ProbeRequest {
+  string target = 1;
   string url = 2;
   uint32 timeout_ms = 3;
+  uint32 offset = 4;
+  uint32 limit = 5;
+}
+message ProbeResult {
+  repeated DelaySample samples = 1;
+  optional uint32 next_offset = 2;
+}
+message CloseConnectionRequest { uint64 id = 1; }
+message SystemProxyRequest { bool enabled = 1; }
+message FetchRequest { string url = 1; string user_agent = 2; }
+message FetchResult { string text = 1; ProfileFormat format = 2; }
+message LogLevelRequest { LogLevel level = 1; }
+
+message State {
+  uint64 revision = 1;
+  uint64 generation = 2;
+  bool running = 3;
+  Mode mode = 4;
+  string profile_name = 5;
+  SystemProxyState system_proxy = 6;
+  ListenView configured_listen = 7;
+  ListenView active_listen = 8;
+  Traffic traffic = 9;
+  bool has_config = 10;
+  LogLevel log_level = 11;
+  uint32 warning_count = 12;
 }
 
-message CloseConnectionRequest {
-  uint64 id = 1;
+enum SystemProxyState {
+  SYSTEM_PROXY_STATE_UNSPECIFIED = 0;
+  SYSTEM_PROXY_STATE_UNSUPPORTED = 1;
+  SYSTEM_PROXY_STATE_OFF = 2;
+  SYSTEM_PROXY_STATE_ENABLED = 3;
+  SYSTEM_PROXY_STATE_RESTORE_PENDING = 4;
 }
 
-message SetSystemProxyRequest {
-  bool enabled = 1;
+enum Section {
+  SECTION_UNSPECIFIED = 0;
+  SECTION_PROXIES = 1;
+  SECTION_GROUPS = 2;
+  SECTION_MEMBERS = 3;
+  SECTION_RULES = 4;
+  SECTION_CONNECTIONS = 5;
+  SECTION_LOGS = 6;
+  SECTION_WARNINGS = 7;
 }
 
-message FetchSubscriptionRequest {
-  string url = 1;
-  string user_agent = 2;
+message PageRequest {
+  Section section = 1;
+  uint32 limit = 2;
+  uint32 offset = 3;
+  // Exclusive descending ID cursor for connections and logs. Omit for first page.
+  optional uint64 before_id = 4;
+  string group = 5;
+  bool active_only = 6;
 }
 
-message SetLogLevelRequest {
-  string level = 1;
-}
-
-message ServerMessage {
-  uint64 request_id = 1;
-  oneof body {
-    CommandResult result = 2;
-    Snapshot snapshot = 3;
-    Event event = 4;
-    SubscriptionResult subscription = 5;
-  }
-}
-
-message CommandResult {
-  bool ok = 1;
-  string message = 2;
-  Snapshot snapshot = 3;
-  repeated DelaySample delays = 4;
-}
-
-message SubscriptionResult {
-  bool ok = 1;
-  string message = 2;
-  string yaml = 3;
-}
-
-message Snapshot {
-  bool running = 1;
-  string mode = 2;
-  string profile_name = 3;
-  bool system_proxy = 4;
-  Traffic traffic = 5;
-  repeated ProxyView proxies = 6;
-  repeated GroupView groups = 7;
+message Page {
+  Section section = 1;
+  optional uint32 next_offset = 2;
+  optional uint64 next_before_id = 3;
+  string group = 4;
+  repeated ProxyView proxies = 5;
+  repeated GroupView groups = 6;
+  repeated string members = 7;
   repeated RuleView rules = 8;
   repeated ConnectionView connections = 9;
   repeated LogView logs = 10;
-  ListenView listen = 11;
-  bool has_config = 12;
-  repeated string warnings = 13;
-  string version = 14;
+  repeated string warnings = 11;
 }
 
 message Traffic {
   uint64 upload_total = 1;
   uint64 download_total = 2;
-  uint64 upload_speed = 3;
-  uint64 download_speed = 4;
+  uint64 upload_bytes_per_second = 3;
+  uint64 download_bytes_per_second = 4;
+  uint64 rate_sample_id = 5;
 }
 
 message ProxyView {
@@ -132,17 +194,17 @@ message ProxyView {
   string kind = 2;
   string server = 3;
   uint32 port = 4;
-  uint32 delay_ms = 5;
-  bool has_delay = 6;
-  string error = 7;
-  bool udp = 8;
+  optional uint32 delay_ms = 5;
+  string error = 6;
+  bool udp = 7;
+  optional uint64 delay_sample_id = 8;
 }
 
 message GroupView {
   string name = 1;
   string kind = 2;
   string now = 3;
-  repeated string proxies = 4;
+  uint32 member_count = 4;
 }
 
 message RuleView {
@@ -159,19 +221,22 @@ message ConnectionView {
   string destination = 4;
   string host = 5;
   string rule = 6;
-  string proxy = 7;
-  string chain = 8;
-  uint64 upload = 9;
-  uint64 download = 10;
-  int64 start_unix_ms = 11;
-  int64 end_unix_ms = 12;
-  bool active = 13;
+  string policy = 7;
+  string leaf = 8;
+  repeated string chain = 9;
+  uint64 upload = 10;
+  uint64 download = 11;
+  int64 start_unix_ms = 12;
+  optional int64 end_unix_ms = 13;
+  bool active = 14;
+  uint64 generation = 15;
+  uint64 revision = 16;
 }
 
 message LogView {
   uint64 id = 1;
   int64 unix_ms = 2;
-  string level = 3;
+  LogLevel level = 3;
   string message = 4;
 }
 
@@ -181,23 +246,78 @@ message ListenView {
   uint32 mixed_port = 3;
   bool allow_lan = 4;
   string bind = 5;
-  bool dns_enabled = 6;
-  string dns_listen = 7;
+  optional string dns_listen = 6;
 }
 
 message DelaySample {
   string name = 1;
-  uint32 delay_ms = 2;
-  bool ok = 3;
-  string error = 4;
+  optional uint32 delay_ms = 2;
+  string error = 3;
+  uint64 sample_id = 4;
+}
+
+message Failure {
+  enum Code {
+    CODE_UNSPECIFIED = 0;
+    CODE_INVALID_ARGUMENT = 1;
+    CODE_CONFIG_INVALID = 2;
+    CODE_FAILED_PRECONDITION = 3;
+    CODE_BIND_FAILED = 4;
+    CODE_NOT_FOUND = 5;
+    CODE_CONFLICT = 6;
+    CODE_NETWORK = 7;
+    CODE_BUSY = 8;
+    CODE_UNSUPPORTED = 9;
+    CODE_SYSTEM_PROXY = 10;
+    CODE_INTERNAL = 11;
+    CODE_TOO_LARGE = 12;
+  }
+  Code code = 1;
+  string message = 2;
+  repeated Diagnostic diagnostics = 3;
+  // Stop may have closed listeners even if system proxy restoration failed.
+  State state = 4;
+}
+
+message Reply {
+  uint64 request_id = 1;
+  uint64 generation = 2;
+  oneof body {
+    Hello hello = 10;
+    State state = 11;
+    InspectResult inspection = 12;
+    Page page = 13;
+    ProbeResult probe = 14;
+    FetchResult fetched = 15;
+    Empty ack = 16;
+    Failure failure = 17;
+  }
+}
+
+message EventFilter {
+  bool traffic = 1;
+  bool connections = 2;
+  bool logs = 3;
+  bool delays = 4;
 }
 
 message Event {
+  uint64 sequence = 1;
+  uint64 generation = 2;
   oneof body {
-    Traffic traffic = 1;
-    ConnectionView connection = 2;
-    LogView log = 3;
-    DelaySample proxy_delay = 4;
-    Snapshot snapshot = 5;
+    State state = 10;
+    ConnectionView connection = 11;
+    LogView log = 12;
+    DelaySample delay = 13;
+    Empty groups_changed = 14;
   }
+}
+
+message PollBatch {
+  repeated Reply replies = 1;
+  repeated Event events = 2;
+  // Latest sample for this batch. May coalesce and has no event sequence.
+  Traffic traffic = 3;
+  // Total known dropped events since the previous nonempty poll.
+  uint64 dropped_events = 4;
 }

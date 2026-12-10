@@ -1,16 +1,21 @@
-use std::sync::{Arc, Once};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use tokio::net::TcpStream;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 
-use crate::{bail, Error, Result};
+use crate::{Error, Result, bail};
 
-pub fn install_crypto() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .clone()
 }
 
 #[derive(Debug)]
@@ -62,12 +67,30 @@ impl ServerCertVerifier for SkipServerVerify {
 }
 
 pub fn client_config(skip_verify: bool, alpn: &[String]) -> Result<Arc<ClientConfig>> {
-    install_crypto();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    static VERIFIED: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    static UNVERIFIED: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    let cache = if skip_verify { &UNVERIFIED } else { &VERIFIED };
+    let base = if let Some(existing) = cache.get() {
+        existing.clone()
+    } else {
+        let fresh = Arc::new(build_client_config(skip_verify)?);
+        cache.get_or_init(|| fresh).clone()
+    };
+    if alpn.is_empty() {
+        Ok(base)
+    } else {
+        let mut config = (*base).clone();
+        config.alpn_protocols = alpn.iter().map(|item| item.as_bytes().to_vec()).collect();
+        Ok(Arc::new(config))
+    }
+}
+
+fn build_client_config(skip_verify: bool) -> Result<ClientConfig> {
+    let provider = provider();
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|err| Error::new(format!("无法初始化 TLS：{err}")))?;
-    let mut config = if skip_verify {
+    let config = if skip_verify {
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(SkipServerVerify(provider)))
@@ -77,10 +100,7 @@ pub fn client_config(skip_verify: bool, alpn: &[String]) -> Result<Arc<ClientCon
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         builder.with_root_certificates(roots).with_no_client_auth()
     };
-    if !alpn.is_empty() {
-        config.alpn_protocols = alpn.iter().map(|item| item.as_bytes().to_vec()).collect();
-    }
-    Ok(Arc::new(config))
+    Ok(config)
 }
 
 pub fn server_name(host: &str) -> Result<ServerName<'static>> {
@@ -93,24 +113,79 @@ pub fn server_name(host: &str) -> Result<ServerName<'static>> {
     ServerName::try_from(host.to_string()).map_err(|_| Error::new(format!("无效的服务器名 {host}")))
 }
 
-pub async fn resolve_socket(host: &str, port: u16, ipv6: bool) -> Result<std::net::SocketAddr> {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return Ok(std::net::SocketAddr::new(ip, port));
+async fn host_addresses(host: &str, port: u16, ipv6: bool) -> Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let mut matched = Vec::new();
-    let iter = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|err| Error::new(format!("无法解析 {host}：{err}")))?;
-    for addr in iter {
-        matched.push(addr);
+    let resolved = tokio::net::lookup_host((host, port)).await?;
+    let addrs: Vec<_> = resolved
+        .filter(|addr| ipv6 || addr.is_ipv4())
+        .take(32)
+        .collect();
+    if addrs.is_empty() {
+        bail!("无法解析服务器地址");
     }
-    if !ipv6 {
-        if let Some(v4) = matched.iter().find(|addr| addr.is_ipv4()) {
-            return Ok(*v4);
+    Ok(addrs)
+}
+
+pub async fn resolve_socket(host: &str, port: u16, ipv6: bool) -> Result<SocketAddr> {
+    Ok(host_addresses(host, port, ipv6).await?[0])
+}
+
+pub async fn connect_host(host: &str, port: u16, ipv6: bool) -> Result<TcpStream> {
+    connect_addresses(host_addresses(host, port, ipv6).await?).await
+}
+
+pub async fn connect_addresses(addrs: Vec<SocketAddr>) -> Result<TcpStream> {
+    if let [only] = addrs.as_slice() {
+        let stream = TcpStream::connect(*only).await?;
+        let _ = stream.set_nodelay(true);
+        return Ok(stream);
+    }
+    let mut addrs = addrs.into_iter();
+    let Some(first) = addrs.next() else {
+        bail!("没有可拨号地址");
+    };
+    let (same, other): (Vec<_>, Vec<_>) = addrs.partition(|addr| addr.is_ipv4() == first.is_ipv4());
+    let mut ordered = vec![first];
+    let mut same = same.into_iter();
+    let mut other = other.into_iter();
+    while ordered.len() < 16 {
+        match (other.next(), same.next()) {
+            (None, None) => break,
+            (other, same) => {
+                ordered.extend(other);
+                ordered.extend(same);
+            }
         }
     }
-    matched
-        .into_iter()
-        .next()
-        .ok_or_else(|| Error::new(format!("无法解析 {host}")))
+    let mut dial = FuturesUnordered::new();
+    let mut next = ordered.into_iter();
+    dial.push(TcpStream::connect(next.next().expect("first address")));
+    let delay = Duration::from_millis(250);
+    let mut launch = tokio::time::interval_at(tokio::time::Instant::now() + delay, delay);
+    launch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut more = true;
+    let mut last = Error::new("没有可用地址");
+    loop {
+        tokio::select! {
+            _ = launch.tick(), if more => {
+                if let Some(addr) = next.next() { dial.push(TcpStream::connect(addr)); }
+                else { more = false; }
+            }
+            Some(result) = dial.next(), if !dial.is_empty() => {
+                match result {
+                    Ok(stream) => {
+                        let _ = stream.set_nodelay(true);
+                        return Ok(stream);
+                    }
+                    Err(err) => {
+                        last = err.into();
+                        if dial.is_empty() { launch.reset_immediately(); }
+                    }
+                }
+            }
+            else => return Err(last),
+        }
+    }
 }

@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use crate::{bail, Result};
+use crate::{Result, bail};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Host {
@@ -32,7 +32,7 @@ impl Host {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
     pub host: Host,
     pub port: u16,
@@ -69,6 +69,37 @@ impl Network {
             Network::Udp => "udp",
         }
     }
+}
+
+pub fn parse_host(input: &str) -> Result<Host> {
+    let bare = input
+        .strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
+        .unwrap_or(input);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(Host::Ip(ip));
+    }
+    if input.len() > 1024
+        || input
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || r"/%\#?@:[".contains(ch))
+    {
+        bail!("主机名无效");
+    }
+    let normalized = idna::domain_to_ascii(input).map_err(|_| crate::Error::new("主机名无效"))?;
+    let dns = normalized.trim_end_matches('.').to_ascii_lowercase();
+    if dns.len() > 253
+        || dns.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+    {
+        bail!("主机名无效");
+    }
+    Ok(Host::Domain(dns))
 }
 
 pub fn write_socks_addr(buf: &mut Vec<u8>, target: &Target) {
