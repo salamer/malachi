@@ -203,7 +203,7 @@ AnyTLS 复用最近归还的空闲 TLS 会话。一个会话同一时间只跑�
 
 故意不做，出现就报错，不会降级成直连：
 
-TUN、透明代理、VMess、REALITY、Hysteria、TUIC、WireGuard、GeoIP、GeoSite、远程规则集、外部代理集合、插件、非 TCP 传输、`dialer-proxy`、`respect-rules: true`、Shadowsocks 2022 多用户 iPSK。
+TUN 整机劫持、透明代理、VMess、REALITY、Hysteria、TUIC、WireGuard、GeoSite、外部代理集合、插件、非 TCP 传输、`dialer-proxy`、`respect-rules: true`、Shadowsocks 2022 多用户 iPSK、`PROCESS-NAME`。`GEOIP,CN` 和 Surge 的 HTTPS `RULE-SET` 可以导入。`hijack-dns` 不会改系统路由，DNS 监听在 `127.0.0.1:1053`。订阅开头的 `#!MANAGED-CONFIG` 不会自动刷新。
 
 ## FFI 和链接
 

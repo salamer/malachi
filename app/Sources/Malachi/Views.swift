@@ -1,4 +1,5 @@
 import AppKit
+import Charts
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -95,6 +96,7 @@ struct OverviewView: View {
                         .foregroundStyle(.secondary)
                 }
                 trafficCard
+                policyChart
                 HStack(alignment: .top, spacing: 16) {
                     modeCard
                     proxyCard
@@ -128,10 +130,55 @@ struct OverviewView: View {
                 Divider().frame(height: 36)
                 stat("上传", formatRate(model.traffic.uploadSpeed), formatBytes(model.traffic.upload))
             }
-            SpeedChart(samples: model.speeds)
-                .frame(height: 72)
+            TrafficChart(samples: model.speeds)
+                .frame(height: 160)
         }
         .malachiCard()
+    }
+
+    private var policyChart: some View {
+        let rows = policyLoads
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("活动连接").font(.headline)
+            if rows.isEmpty {
+                Text(model.running ? "当前没有活动连接" : "启动代理后，这里按策略显示正在走的流量")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 80, alignment: .leading)
+            } else {
+                Chart(rows) { row in
+                    BarMark(
+                        x: .value("字节", row.bytes),
+                        y: .value("策略", row.policy)
+                    )
+                    .foregroundStyle(by: .value("策略", row.policy))
+                    .annotation(position: .trailing) {
+                        Text(formatBytes(UInt64(row.bytes)))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .chartLegend(.hidden)
+                .chartXAxis(.hidden)
+                .frame(height: CGFloat(max(rows.count, 1)) * 36)
+            }
+        }
+        .malachiCard()
+    }
+
+    private var policyLoads: [PolicyLoad] {
+        let active = model.connections.filter(\.active)
+        let grouped = Dictionary(grouping: active, by: \.policy)
+        return grouped.map { policy, rows in
+            PolicyLoad(
+                policy: policy.isEmpty ? "未分类" : policy,
+                bytes: rows.reduce(0) { $0 + $1.upload + $1.download },
+                count: rows.count
+            )
+        }
+        .sorted { $0.bytes > $1.bytes }
+        .prefix(6)
+        .map { $0 }
     }
 
     private var modeCard: some View {
@@ -199,22 +246,74 @@ struct OverviewView: View {
     }
 }
 
-struct SpeedChart: View {
-    var samples: [Double]
+struct PolicyLoad: Identifiable {
+    var policy: String
+    var bytes: UInt64
+    var count: Int
+    var id: String { policy }
+}
 
-    var body: some View {
-        Canvas { context, size in
-            let maxValue = max(samples.max() ?? 1, 1)
-            var path = Path()
-            for (index, sample) in samples.enumerated() {
-                let x = size.width * CGFloat(index) / CGFloat(max(samples.count - 1, 1))
-                let y = size.height - size.height * CGFloat(sample / maxValue)
-                if index == 0 { path.move(to: CGPoint(x: x, y: y)) }
-                else { path.addLine(to: CGPoint(x: x, y: y)) }
-            }
-            context.stroke(path, with: .color(Color.accentColor), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+struct TrafficChart: View {
+    var samples: [RateSample]
+
+    private var points: [RatePoint] {
+        samples.flatMap { sample in
+            [
+                RatePoint(id: "\(sample.id)-down", tick: sample.id, direction: "下载", value: sample.download),
+                RatePoint(id: "\(sample.id)-up", tick: sample.id, direction: "上传", value: sample.upload),
+            ]
         }
     }
+
+    var body: some View {
+        if samples.count < 2 {
+            Text("速率图会在有流量采样后出现")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        } else {
+            Chart(points) { point in
+                AreaMark(
+                    x: .value("采样", point.tick),
+                    y: .value("字节/秒", point.value),
+                    series: .value("方向", point.direction)
+                )
+                .interpolationMethod(.catmullRom)
+                .foregroundStyle(by: .value("方向", point.direction))
+                LineMark(
+                    x: .value("采样", point.tick),
+                    y: .value("字节/秒", point.value),
+                    series: .value("方向", point.direction)
+                )
+                .interpolationMethod(.catmullRom)
+                .foregroundStyle(by: .value("方向", point.direction))
+            }
+            .chartForegroundStyleScale([
+                "下载": Color.blue,
+                "上传": Color.orange,
+            ])
+            .chartLegend(position: .top, alignment: .leading)
+            .chartXAxis(.hidden)
+            .chartYAxis {
+                AxisMarks(position: .leading) { value in
+                    AxisGridLine()
+                    AxisValueLabel {
+                        if let number = value.as(Double.self) {
+                            Text(shortRate(UInt64(max(number, 0))))
+                                .font(.caption2.monospacedDigit())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct RatePoint: Identifiable {
+    var id: String
+    var tick: Int
+    var direction: String
+    var value: Double
 }
 
 struct PoliciesView: View {

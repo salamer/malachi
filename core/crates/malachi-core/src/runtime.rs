@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,6 +14,7 @@ use crate::outbound::{
     UdpTransport, VlessUdp, connect_direct_tcp, connect_http, connect_socks_tcp, connect_ss_tcp,
     connect_trojan_tcp, connect_vless_tcp, prepare_ss_key,
 };
+use crate::geoip::GeoIpCn;
 use crate::rules::{MatchResult, Meta, Rule};
 use crate::snapshot::{GroupSnap, ProxySnap, RuleSnap};
 use crate::{Result, bail};
@@ -24,6 +25,9 @@ pub struct Runtime {
     pub groups: HashMap<String, GroupRt>,
     pub group_order: Vec<String>,
     pub rules: Vec<Rule>,
+    pub rule_sets: HashMap<String, Vec<Rule>>,
+    pub geoip_cn: GeoIpCn,
+    pub bypass: Vec<String>,
     pub bind: IpAddr,
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
@@ -152,7 +156,10 @@ impl Runtime {
         let mut proxy_order = Vec::new();
         for proxy in &config.proxies {
             proxy_order.push(proxy.name().to_string());
-            proxies.insert(proxy.name().to_string(), leaf_from(proxy, config.ipv6)?);
+            proxies.insert(
+                proxy.name().to_string(),
+                leaf_from(proxy, config.ipv6, &config.host_aliases, config.host_for_proxy)?,
+            );
         }
         let mut groups = HashMap::new();
         let mut group_order = Vec::new();
@@ -185,6 +192,9 @@ impl Runtime {
             groups,
             group_order,
             rules: config.rules.clone(),
+            rule_sets: config.rule_sets.clone(),
+            geoip_cn: config.geoip_cn.clone(),
+            bypass: config.bypass.clone(),
             bind,
             http_port: config.http_port,
             socks_port: config.socks_port,
@@ -313,7 +323,19 @@ fn group_rt(group: &GroupConfig, saved: &HashMap<String, String>) -> GroupRt {
     }
 }
 
-fn leaf_from(proxy: &ProxyConfig, ipv6: bool) -> Result<Leaf> {
+fn leaf_from(
+    proxy: &ProxyConfig,
+    ipv6: bool,
+    aliases: &HashMap<String, String>,
+    rewrite: bool,
+) -> Result<Leaf> {
+    let server_of = |server: &str| -> String {
+        if rewrite {
+            rewrite_proxy_host(server, aliases)
+        } else {
+            server.to_string()
+        }
+    };
     match proxy {
         ProxyConfig::Shadowsocks {
             server,
@@ -325,8 +347,9 @@ fn leaf_from(proxy: &ProxyConfig, ipv6: bool) -> Result<Leaf> {
         } => {
             let method = SsMethod::parse(cipher)?;
             let key = prepare_ss_key(method, password)?;
+            let server = server_of(server);
             Ok(Leaf::Shadowsocks {
-                server: server.clone(),
+                server,
                 port: *port,
                 method,
                 key,
@@ -340,13 +363,16 @@ fn leaf_from(proxy: &ProxyConfig, ipv6: bool) -> Result<Leaf> {
             tls,
             udp,
             ..
-        } => Ok(Leaf::Trojan {
+        } => {
+            let server = server_of(server);
+            Ok(Leaf::Trojan {
             server: server.clone(),
             port: *port,
             password: password.clone(),
-            tls: finish_tls(tls, server),
+            tls: finish_tls(tls, &server),
             udp: *udp,
-        }),
+        })
+        }
         ProxyConfig::Vless {
             server,
             port,
@@ -354,13 +380,16 @@ fn leaf_from(proxy: &ProxyConfig, ipv6: bool) -> Result<Leaf> {
             tls,
             udp,
             ..
-        } => Ok(Leaf::Vless {
+        } => {
+            let server = server_of(server);
+            Ok(Leaf::Vless {
             server: server.clone(),
             port: *port,
             uuid: uuid.clone(),
-            tls: finish_tls(tls, server),
+            tls: finish_tls(tls, &server),
             udp: *udp,
-        }),
+        })
+        }
         ProxyConfig::AnyTls {
             server,
             port,
@@ -372,7 +401,8 @@ fn leaf_from(proxy: &ProxyConfig, ipv6: bool) -> Result<Leaf> {
             min_idle,
             ..
         } => {
-            let tls = finish_tls(tls, server);
+            let server = server_of(server);
+            let tls = finish_tls(tls, &server);
             let pool = AnyTlsPool::new(AnyTlsSettings {
                 server: server.clone(),
                 port: *port,
@@ -399,13 +429,16 @@ fn leaf_from(proxy: &ProxyConfig, ipv6: bool) -> Result<Leaf> {
             password,
             tls,
             ..
-        } => Ok(Leaf::Http {
+        } => {
+            let server = server_of(server);
+            Ok(Leaf::Http {
             server: server.clone(),
             port: *port,
             username: username.clone(),
             password: password.clone(),
-            tls: finish_tls(tls, server),
-        }),
+            tls: finish_tls(tls, &server),
+        })
+        }
         ProxyConfig::Socks {
             server,
             port,
@@ -414,15 +447,33 @@ fn leaf_from(proxy: &ProxyConfig, ipv6: bool) -> Result<Leaf> {
             tls,
             udp,
             ..
-        } => Ok(Leaf::Socks {
+        } => {
+            let server = server_of(server);
+            Ok(Leaf::Socks {
             server: server.clone(),
             port: *port,
             username: username.clone(),
             password: password.clone(),
-            tls: finish_tls(tls, server),
+            tls: finish_tls(tls, &server),
             udp: *udp,
-        }),
+        })
+        }
     }
+}
+
+fn rewrite_proxy_host(server: &str, aliases: &HashMap<String, String>) -> String {
+    let mut current = server.trim_end_matches('.').to_ascii_lowercase();
+    let mut seen = HashSet::new();
+    for _ in 0..8 {
+        if !seen.insert(current.clone()) {
+            break;
+        }
+        let Some(next) = aliases.get(&current) else {
+            break;
+        };
+        current = next.trim_end_matches('.').to_ascii_lowercase();
+    }
+    current
 }
 
 fn finish_tls(tls: &crate::config::TlsOptions, server: &str) -> crate::config::TlsOptions {
@@ -457,13 +508,17 @@ pub async fn choose<'a>(
     }
     let mut resolved = Vec::new();
     let mut looked_up = false;
-    let host = meta.target.host_display();
+    let host = meta
+        .target
+        .host_display()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     for rule in &runtime.rules {
-        let mut matched = rule.matches_normalized(meta, &host, &resolved);
+        let mut matched = rule.decide(meta, &host, &resolved, &runtime.rule_sets, &runtime.geoip_cn);
         if matched == MatchResult::NeedResolve && !looked_up {
             looked_up = true;
             resolved = dns.lookup(&host, runtime.ipv6).await.unwrap_or_default();
-            matched = rule.matches_normalized(meta, &host, &resolved);
+            matched = rule.decide(meta, &host, &resolved, &runtime.rule_sets, &runtime.geoip_cn);
         }
         if matched == MatchResult::Hit {
             return Decision {

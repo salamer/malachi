@@ -183,6 +183,12 @@ struct TrafficInfo: Equatable {
     var rateSample: UInt64 = 0
 }
 
+struct RateSample: Identifiable, Equatable {
+    var id: Int
+    var upload: Double
+    var download: Double
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var page: AppPage = .overview
@@ -199,7 +205,8 @@ final class AppModel: ObservableObject {
     @Published var coreVersion = ""
     @Published var logLevel: Malachi_V2_LogLevel = .info
     @Published var traffic = TrafficInfo()
-    @Published var speeds: [Double] = Array(repeating: 0, count: 48)
+    @Published var speeds: [RateSample] = []
+    private var speedTick = 0
     @Published var configured = ListenInfo()
     @Published var active = ListenInfo()
     @Published var proxies: [ProxyRow] = []
@@ -776,9 +783,13 @@ final class AppModel: ObservableObject {
             traffic.rateSample = sample.rateSampleID
             traffic.uploadSpeed = sample.uploadBytesPerSecond
             traffic.downloadSpeed = sample.downloadBytesPerSecond
-            let point = Double(sample.uploadBytesPerSecond + sample.downloadBytesPerSecond)
-            speeds.append(point)
-            if speeds.count > 48 { speeds.removeFirst(speeds.count - 48) }
+            speedTick += 1
+            speeds.append(RateSample(
+                id: speedTick,
+                upload: Double(sample.uploadBytesPerSecond),
+                download: Double(sample.downloadBytesPerSecond)
+            ))
+            if speeds.count > 60 { speeds.removeFirst(speeds.count - 60) }
         }
     }
 

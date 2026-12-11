@@ -10,6 +10,7 @@ pub struct ProxyTarget {
     host: IpAddr,
     http: Option<u16>,
     socks: Option<u16>,
+    bypass: Vec<String>,
 }
 
 impl ProxyTarget {
@@ -33,7 +34,12 @@ impl ProxyTarget {
                 "没有可用于系统代理的端口",
             ));
         }
-        Ok(Self { host, http, socks })
+        Ok(Self {
+            host,
+            http,
+            socks,
+            bypass: runtime.bypass.clone(),
+        })
     }
 }
 
@@ -391,10 +397,11 @@ mod macos {
                     return Err(failure("请先在系统网络设置里关闭 PAC 或自动代理发现"));
                 }
             }
+            let bypass = bypass_domains(&name).await.unwrap_or_default();
             services.push(ServiceBackup {
                 name,
                 settings: settings.try_into().expect("one entry per scheme"),
-                legacy_bypass: None,
+                legacy_bypass: Some(bypass),
             });
         }
         if services.is_empty() {
@@ -429,6 +436,11 @@ mod macos {
                 } else {
                     networksetup(&[toggle, &service.name, "off"]).await?;
                 }
+            }
+            if !target.bypass.is_empty() {
+                let mut args = vec!["-setproxybypassdomains", service.name.as_str()];
+                args.extend(target.bypass.iter().map(String::as_str));
+                networksetup(&args).await?;
             }
         }
         Ok(())
@@ -473,6 +485,20 @@ mod macos {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    async fn bypass_domains(name: &str) -> Result<Vec<String>> {
+        let text = networksetup(&["-getproxybypassdomains", name]).await?;
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("aren't any") || lower.contains("there are no") {
+            return Ok(Vec::new());
+        }
+        Ok(text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.to_ascii_lowercase().starts_with("there "))
+            .map(str::to_owned)
+            .collect())
     }
 
     async fn networksetup(args: &[&str]) -> Result<String> {

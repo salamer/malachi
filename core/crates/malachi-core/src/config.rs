@@ -34,7 +34,20 @@ pub struct Config {
     pub proxies: Vec<ProxyConfig>,
     pub groups: Vec<GroupConfig>,
     pub rules: Vec<Rule>,
+    pub rule_providers: HashMap<String, RuleProvider>,
+    pub rule_sets: HashMap<String, Vec<Rule>>,
+    pub geoip_cn: crate::geoip::GeoIpCn,
+    pub host_aliases: HashMap<String, String>,
+    pub host_for_proxy: bool,
+    pub bypass: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RuleProvider {
+    pub url: String,
+    pub interval: Duration,
+    pub policy: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,6 +384,12 @@ pub fn parse_config(yaml: &str) -> Result<Config> {
         proxies: Vec::new(),
         groups: Vec::new(),
         rules: Vec::new(),
+        rule_providers: HashMap::new(),
+        rule_sets: HashMap::new(),
+        geoip_cn: crate::geoip::GeoIpCn::default(),
+        host_aliases: HashMap::new(),
+        host_for_proxy: false,
+        bypass: Vec::new(),
         warnings,
     };
 
@@ -410,6 +429,23 @@ pub fn parse_config(yaml: &str) -> Result<Config> {
     }
     if let Some(value) = root.get(Value::String("rules".into())) {
         config.rules = parse_rules(value)?;
+    }
+    if let Some(value) = root.get(Value::String("rule-providers".into())) {
+        config.rule_providers = parse_rule_providers(value)?;
+    }
+    if let Some(value) = root.get(Value::String("host-aliases".into())) {
+        config.host_aliases = parse_host_aliases(value)?;
+    }
+    config.host_for_proxy = optional_bool(root, "host-for-proxy")?.unwrap_or(false);
+    if let Some(value) = root.get(Value::String("proxy-bypass".into())) {
+        config.bypass = string_list_value(value, "proxy-bypass")?;
+    }
+    for rule in &config.rules {
+        if let crate::rules::RuleKind::RuleSet(name) = &rule.kind
+            && !config.rule_providers.contains_key(name)
+        {
+            bail!("RULE-SET {name} 没有对应的 rule-providers");
+        }
     }
 
     let unverified = config
@@ -581,6 +617,10 @@ fn check_root_keys(root: &serde_yaml::Mapping, warnings: &mut Vec<String>) -> Re
         "proxies",
         "proxy-groups",
         "rules",
+        "rule-providers",
+        "host-aliases",
+        "host-for-proxy",
+        "proxy-bypass",
     ];
     const UI_ONLY: &[&str] = &["external-ui", "external-ui-url", "external-ui-name"];
     for (key, value) in root {
@@ -1206,6 +1246,75 @@ fn number_to_status(value: &Value) -> Result<u16> {
         .ok_or_else(|| Error::new("expected-status 里有无效状态码"))
 }
 
+fn parse_rule_providers(value: &Value) -> Result<HashMap<String, RuleProvider>> {
+    let Some(map) = value.as_mapping() else {
+        bail!("rule-providers 必须是映射");
+    };
+    let mut providers = HashMap::new();
+    for (key, item) in map {
+        let Some(name) = key.as_str() else {
+            bail!("规则集名称必须是字符串");
+        };
+        let Some(item) = item.as_mapping() else {
+            bail!("规则集 {name} 必须是映射");
+        };
+        let url = required_string(item, "url")?;
+        if !url.to_ascii_lowercase().starts_with("https://") {
+            bail!("规则集 {name} 只接受 HTTPS 地址");
+        }
+        let policy = required_string(item, "policy")?;
+        let seconds = optional_u64(item, "interval")?.unwrap_or(86_400);
+        if !providers
+            .insert(
+                name.to_string(),
+                RuleProvider {
+                    url,
+                    interval: Duration::from_secs(seconds.max(60)),
+                    policy,
+                },
+            )
+            .is_none()
+        {
+            bail!("规则集名称重复：{name}");
+        }
+    }
+    Ok(providers)
+}
+
+fn parse_host_aliases(value: &Value) -> Result<HashMap<String, String>> {
+    let Some(map) = value.as_mapping() else {
+        bail!("host-aliases 必须是映射");
+    };
+    let mut aliases = HashMap::new();
+    for (key, item) in map {
+        let Some(name) = key.as_str() else {
+            bail!("host-aliases 的域名必须是字符串");
+        };
+        let Some(target) = item.as_str() else {
+            bail!("host-aliases.{name} 必须是域名");
+        };
+        if target.parse::<IpAddr>().is_ok() || target.is_empty() {
+            bail!("host-aliases.{name} 必须是域名");
+        }
+        aliases.insert(name.to_ascii_lowercase(), target.to_ascii_lowercase());
+    }
+    Ok(aliases)
+}
+
+fn string_list_value(value: &Value, key: &str) -> Result<Vec<String>> {
+    let Some(list) = value.as_sequence() else {
+        bail!("{key} 必须是列表");
+    };
+    let mut out = Vec::new();
+    for item in list {
+        let Some(text) = item.as_str() else {
+            bail!("{key} 的每一项必须是字符串");
+        };
+        out.push(text.to_string());
+    }
+    Ok(out)
+}
+
 fn parse_rules(value: &Value) -> Result<Vec<Rule>> {
     let Some(list) = value.as_sequence() else {
         bail!("rules 必须是列表");
@@ -1498,9 +1607,14 @@ rules:
     }
 
     #[test]
-    fn rejects_geoip_rule() {
+    fn accepts_cn_geoip_and_rejects_other_countries() {
         let yaml = "mixed-port: 7890\nrules:\n  - GEOIP,CN,DIRECT\n  - MATCH,DIRECT\n";
-        let err = parse_config(yaml).unwrap_err();
+        let config = parse_config(yaml).unwrap();
+        assert!(matches!(
+            config.rules[0].kind,
+            crate::rules::RuleKind::GeoIp { .. }
+        ));
+        let err = parse_config("mixed-port: 7890\nrules:\n  - GEOIP,US,DIRECT\n").unwrap_err();
         assert!(err.message.contains("GEOIP"), "{}", err.message);
     }
 

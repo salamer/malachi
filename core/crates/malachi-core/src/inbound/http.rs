@@ -90,9 +90,16 @@ async fn serve(
     let Some((target, url)) = target else {
         return empty(StatusCode::BAD_REQUEST);
     };
-    let Ok(meta) = Engine::meta(&client.active, peer, client.port, Network::Tcp, target) else {
+    let Ok(mut meta) = Engine::meta(&client.active, peer, client.port, Network::Tcp, target) else {
         return empty(StatusCode::BAD_REQUEST);
     };
+    if let Some(agent) = request
+        .headers()
+        .get(hyper::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+    {
+        meta.user_agent = agent.to_string();
+    }
     let mut session = match client
         .engine
         .open_tcp(&client.active, &client.run, &meta)

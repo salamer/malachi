@@ -46,6 +46,7 @@ swiftc \
   -L "$(dirname "$LIB")" \
   -lmalachi_ffi \
   -framework SwiftUI \
+  -framework Charts \
   -framework AppKit \
   -framework Foundation \
   -framework Security \

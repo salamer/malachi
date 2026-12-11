@@ -27,6 +27,10 @@ pub enum RuleKind {
     InPort(PortSet),
     Network(Network),
     Match,
+    RuleSet(String),
+    GeoIp { country: String, no_resolve: bool },
+    Quic,
+    UserAgent(String),
 }
 
 impl RuleKind {
@@ -50,6 +54,10 @@ impl RuleKind {
             RuleKind::InPort(_) => "IN-PORT",
             RuleKind::Network(_) => "NETWORK",
             RuleKind::Match => "MATCH",
+            RuleKind::RuleSet(_) => "RULE-SET",
+            RuleKind::GeoIp { .. } => "GEOIP",
+            RuleKind::Quic => "QUIC",
+            RuleKind::UserAgent(_) => "USER-AGENT",
         }
     }
 
@@ -72,7 +80,19 @@ impl RuleKind {
                 ports.raw.clone()
             }
             RuleKind::Network(network) => network.as_str().to_string(),
-            RuleKind::Match => String::new(),
+            RuleKind::Match | RuleKind::Quic => String::new(),
+            RuleKind::UserAgent(pattern) => pattern.clone(),
+            RuleKind::RuleSet(name) => name.clone(),
+            RuleKind::GeoIp {
+                country,
+                no_resolve,
+            } => {
+                if *no_resolve {
+                    format!("{country},no-resolve")
+                } else {
+                    country.clone()
+                }
+            }
         }
     }
 }
@@ -103,7 +123,7 @@ impl Rule {
             bail!("空规则");
         }
         let kind_text = parts[0].to_ascii_uppercase();
-        let (payload, target) = if kind_text == "MATCH" {
+        let (payload, target) = if kind_text == "MATCH" || kind_text == "QUIC" {
             if parts.len() != 2 {
                 bail!("MATCH 规则格式应为 MATCH,目标：{input}");
             }
@@ -116,8 +136,8 @@ impl Rule {
             let payload = parts[1..parts.len() - 1].join(",");
             (payload, target)
         };
-        if no_resolve && !matches!(kind_text.as_str(), "IP-CIDR" | "IP-CIDR6") {
-            bail!("仅 IP-CIDR 和 IP-CIDR6 支持 no-resolve");
+        if no_resolve && !matches!(kind_text.as_str(), "IP-CIDR" | "IP-CIDR6" | "GEOIP") {
+            bail!("仅 IP-CIDR、IP-CIDR6 和 GEOIP 支持 no-resolve");
         }
         let kind = match kind_text.as_str() {
             "DOMAIN" => RuleKind::Domain(payload.to_ascii_lowercase()),
@@ -158,7 +178,29 @@ impl Rule {
                 RuleKind::Network(network)
             }
             "MATCH" => RuleKind::Match,
-            "GEOIP" | "GEOSITE" | "GEOIP," | "RULE-SET" | "SUB-RULE" | "SCRIPT" | "AND" | "OR"
+            "QUIC" => {
+                if parts.len() != 2 {
+                    bail!("QUIC 规则格式应为 QUIC,目标：{input}");
+                }
+                RuleKind::Quic
+            }
+            "USER-AGENT" => RuleKind::UserAgent(payload),
+            "GEOIP" => {
+                if !payload.eq_ignore_ascii_case("CN") {
+                    bail!("目前只支持 GEOIP,CN");
+                }
+                RuleKind::GeoIp {
+                    country: "CN".into(),
+                    no_resolve,
+                }
+            }
+            "RULE-SET" => {
+                if payload.is_empty() || payload.contains('/') || payload.contains(' ') {
+                    bail!("RULE-SET 需要规则集名称");
+                }
+                RuleKind::RuleSet(payload)
+            }
+            "GEOSITE" | "GEOIP," | "SUB-RULE" | "SCRIPT" | "AND" | "OR"
             | "NOT" | "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-NAME-REGEX" | "UID" | "DSCP"
             | "IP-ASN" | "SRC-GEOIP" | "IN-TYPE" | "IN-NAME" | "IN-USER" => {
                 bail!("不支持的规则类型 {kind_text}（{input}）。它不会被跳过或降级为直连")
@@ -213,11 +255,66 @@ impl Rule {
             RuleKind::InPort(ports) => ports.contains(meta.inbound_port),
             RuleKind::Network(network) => *network == meta.network,
             RuleKind::Match => true,
+            RuleKind::Quic => meta.network == Network::Udp && meta.target.port == 443,
+            RuleKind::UserAgent(pattern) => {
+                !meta.user_agent.is_empty() && wildcard_match(pattern, &meta.user_agent)
+            }
+            RuleKind::RuleSet(_) | RuleKind::GeoIp { .. } => false,
         };
         if hit {
             MatchResult::Hit
         } else {
             MatchResult::Miss
+        }
+    }
+
+    pub fn decide(
+        &self,
+        meta: &Meta,
+        host: &str,
+        resolved: &[IpAddr],
+        sets: &std::collections::HashMap<String, Vec<Rule>>,
+        geo: &crate::geoip::GeoIpCn,
+    ) -> MatchResult {
+        match &self.kind {
+            RuleKind::RuleSet(name) => {
+                let Some(list) = sets.get(name) else {
+                    return MatchResult::Miss;
+                };
+                let mut need = false;
+                for rule in list {
+                    match rule.decide(meta, host, resolved, sets, geo) {
+                        MatchResult::Hit => return MatchResult::Hit,
+                        MatchResult::NeedResolve => need = true,
+                        MatchResult::Miss => {}
+                    }
+                }
+                if need {
+                    MatchResult::NeedResolve
+                } else {
+                    MatchResult::Miss
+                }
+            }
+            RuleKind::GeoIp {
+                country,
+                no_resolve,
+            } => {
+                if !country.eq_ignore_ascii_case("CN") || geo.is_empty() {
+                    return MatchResult::Miss;
+                }
+                let ips: Vec<IpAddr> = match &meta.target.host {
+                    Host::Ip(ip) => vec![*ip],
+                    Host::Domain(_) if *no_resolve => return MatchResult::Miss,
+                    Host::Domain(_) if resolved.is_empty() => return MatchResult::NeedResolve,
+                    Host::Domain(_) => resolved.to_vec(),
+                };
+                if ips.iter().any(|ip| geo.contains(*ip)) {
+                    MatchResult::Hit
+                } else {
+                    MatchResult::Miss
+                }
+            }
+            _ => self.matches_normalized(meta, host, resolved),
         }
     }
 }
@@ -236,6 +333,7 @@ pub struct Meta {
     pub source_port: u16,
     pub inbound_port: u16,
     pub target: Target,
+    pub user_agent: String,
 }
 
 impl Target {
@@ -364,6 +462,7 @@ mod tests {
             source_port: 40000,
             inbound_port: 7890,
             target: Target::new(Host::parse(host), port),
+            user_agent: String::new(),
         }
     }
 

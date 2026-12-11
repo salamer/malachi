@@ -58,6 +58,7 @@ impl Drop for Control {
 }
 
 pub struct Engine {
+    data_dir: PathBuf,
     active: ArcSwapOption<Active>,
     state: ArcSwap<StateSnap>,
     control: tokio::sync::Mutex<Control>,
@@ -72,7 +73,7 @@ impl Engine {
     pub async fn new(data_dir: PathBuf) -> Arc<Self> {
         let (events, _) = broadcast::channel(512);
         let monitor = Arc::new(Monitor::new(events.clone()));
-        let mut system = SystemProxy::new(data_dir);
+        let mut system = SystemProxy::new(data_dir.clone());
         if let Err(err) = system.disable().await {
             monitor.log(LogLevel::Warning, format!("恢复系统代理失败：{err}"));
         }
@@ -90,6 +91,7 @@ impl Engine {
             warning_count: 0,
         };
         let engine = Arc::new(Self {
+            data_dir: data_dir.clone(),
             active: ArcSwapOption::empty(),
             state: ArcSwap::from_pointee(initial),
             control: tokio::sync::Mutex::new(Control {
@@ -172,24 +174,27 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default();
+        let mut config = config::parse_config(&yaml)
+            .map_err(|err| err.as_kind(ErrorKind::ConfigInvalid))?;
+        if !config.has_listener_setting
+            && listen.as_ref().is_none_or(|item| {
+                item.http.is_none() && item.socks.is_none() && item.mixed.is_none()
+            })
+        {
+            config.mixed_port = Some(DEFAULT_PORT);
+        }
+        if let Some(listen) = &listen {
+            config::apply_listen_override(&mut config, listen);
+        }
+        if config.allow_lan && config.authentication.is_empty() && config.lan_allowed.is_empty() {
+            config
+                .warnings
+                .push("已允许局域网访问，且未设置认证或来源网段限制".into());
+        }
+        crate::ruleset::hydrate(&mut config, &self.data_dir)
+            .await
+            .map_err(|err| err.as_kind(ErrorKind::ConfigInvalid))?;
         let runtime = tokio::task::spawn_blocking(move || {
-            let mut config = config::parse_config(&yaml)?;
-            if !config.has_listener_setting
-                && listen.as_ref().is_none_or(|item| {
-                    item.http.is_none() && item.socks.is_none() && item.mixed.is_none()
-                })
-            {
-                config.mixed_port = Some(DEFAULT_PORT);
-            }
-            if let Some(listen) = &listen {
-                config::apply_listen_override(&mut config, listen);
-            }
-            if config.allow_lan && config.authentication.is_empty() && config.lan_allowed.is_empty()
-            {
-                config
-                    .warnings
-                    .push("已允许局域网访问，且未设置认证或来源网段限制".into());
-            }
             config::validate_semantics(&config)?;
             Runtime::compile(&config, &saved)
         })
@@ -394,6 +399,7 @@ impl Engine {
             source_port: peer.port(),
             inbound_port,
             target,
+            user_agent: String::new(),
         })
     }
 

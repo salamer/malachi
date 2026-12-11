@@ -11,6 +11,8 @@ mod probes;
 pub mod profile;
 pub mod relay;
 pub mod rules;
+mod ruleset;
+mod geoip;
 pub mod runtime;
 pub mod snapshot;
 pub mod system_proxy;

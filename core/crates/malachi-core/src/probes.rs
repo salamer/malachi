@@ -280,11 +280,53 @@ async fn probe_once(
     Ok(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32)
 }
 
+pub async fn fetch_https_body(url: &str, user_agent: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut url = parse_web_url(url, true)?;
+    let ua = if user_agent.is_empty() {
+        concat!("Malachi/", env!("CARGO_PKG_VERSION"))
+    } else {
+        user_agent
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for _ in 0..4 {
+            let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+            let tcp = connect_host(host, url.port().unwrap_or(443), true).await?;
+            let mut tls = tokio_rustls::TlsConnector::from(client_config(false, &[])?)
+                .connect(server_name(host)?, tcp)
+                .await?;
+            let request = format!(
+                "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {ua}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+                request_path(&url),
+                http_authority(&url)
+            );
+            tls.write_all(request.as_bytes()).await?;
+            let reply = read_http_response(&mut tls, Some(max_bytes)).await?;
+            if matches!(reply.status, 301 | 302 | 303 | 307 | 308) {
+                let location = reply
+                    .header("location")
+                    .ok_or_else(|| Error::new("重定向缺少 Location"))?;
+                let next = url
+                    .join(location)
+                    .map_err(|_| Error::new("重定向地址无效"))?;
+                url = parse_web_url(next.as_str(), true)?;
+                continue;
+            }
+            if reply.status != 200 {
+                bail!("下载返回 HTTP {}", reply.status);
+            }
+            return Ok(reply.body);
+        }
+        bail!("重定向次数超出限制");
+    })
+    .await
+    .map_err(|_| Error::with_kind(ErrorKind::Network, "下载超时"))?
+    .map_err(|err| err.as_kind(ErrorKind::Network))
+}
+
 pub async fn fetch_subscription(
     url: &str,
     user_agent: &str,
 ) -> Result<(crate::profile::Format, String)> {
-    let mut url = parse_web_url(url, true)?;
     if user_agent.len() > 256 || !user_agent.bytes().all(|byte| (32..=126).contains(&byte)) {
         bail!("User-Agent 的长度或字符无效");
     }
@@ -293,27 +335,6 @@ pub async fn fetch_subscription(
     } else {
         user_agent
     };
-    let bytes = tokio::time::timeout(Duration::from_secs(20), async {
-        for _ in 0..4 {
-            let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
-            let tcp = connect_host(host, url.port().unwrap_or(443), true).await?;
-            let mut tls = tokio_rustls::TlsConnector::from(client_config(false, &[])?)
-                .connect(server_name(host)?, tcp).await?;
-            let request = format!("GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {ua}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-                request_path(&url), http_authority(&url));
-            tls.write_all(request.as_bytes()).await?;
-            let reply = read_http_response(&mut tls, Some(MAX_PROFILE_BYTES)).await?;
-            if matches!(reply.status, 301 | 302 | 303 | 307 | 308) {
-                let location = reply.header("location").ok_or_else(|| Error::new("订阅重定向缺少 Location"))?;
-                let next = url.join(location).map_err(|_| Error::new("订阅重定向地址无效"))?;
-                url = parse_web_url(next.as_str(), true)?;
-                continue;
-            }
-            if reply.status != 200 { bail!("订阅服务器返回 HTTP {}", reply.status); }
-            return Ok(reply.body);
-        }
-        bail!("订阅重定向次数超出限制");
-    }).await.map_err(|_| Error::with_kind(ErrorKind::Network, "下载订阅超时"))?
-        .map_err(|err| err.as_kind(ErrorKind::Network))?;
+    let bytes = fetch_https_body(url, ua, MAX_PROFILE_BYTES).await?;
     crate::profile::decode_subscription(bytes)
 }

@@ -35,18 +35,18 @@ Linux 可以运行内核、原生 FFI 和协议回显测试。测试使用本地
 | 监听 | `port`、`socks-port`、`mixed-port`、`allow-lan`、`bind-address`、`lan-allowed-ips`、`authentication`。默认回环地址。YAML 与覆盖参数均未指定端口时使用混合端口 7890。端口 `0` 表示禁用。 |
 | 模式 | `rule`、`global`、`direct`。缺省时生成 GLOBAL 手动组，包含声明的节点和 DIRECT。重新应用 YAML 时采用其中的模式。相同配置名的有效手选项在本进程内沿用。 |
 | 策略组 | `select`、`url-test`、`fallback`、`load-balance`。组可嵌套，配置会验证引用和循环。测速 URL 支持 HTTP 与 HTTPS。`interval` 的数字单位为秒，`timeout` 的数字单位为毫秒，`tolerance` 单位为毫秒。 |
-| 规则 | `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`NETWORK`、`MATCH`。目标 IP 规则支持 `no-resolve`。 |
+| 规则 | `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`、`IP-CIDR`、`IP-CIDR6`、`SRC-IP-CIDR`、`DST-PORT`、`SRC-PORT`、`IN-PORT`、`NETWORK`、`MATCH`、`QUIC`、`USER-AGENT`、`GEOIP,CN`、HTTPS `RULE-SET`。目标 IP 规则和 `GEOIP` 支持 `no-resolve`。规则集在应用配置时下载，缓存在数据目录的 `rules` 下。 | |
 | 出站 | DIRECT、REJECT、Shadowsocks AEAD 和单 PSK 的 Shadowsocks 2022、Trojan、基础 TCP/TLS VLESS、AnyTLS、上游 HTTP CONNECT 和 SOCKS5。HTTP 上游仅承载 TCP。 |
 | DNS | 可开启 TCP/UDP 本机监听。支持静态 hosts、Fake IP、域名过滤、按域名选上游、UDP、TCP、DoT、HTTP/1.1 DoH、系统 A/AAAA 解析。配置了专用域名上游时仅用该列表。普通 fallback 用于上游失败，NXDOMAIN 是有效答复。节点服务端域名默认走系统解析。 |
 | TLS | 默认验证服务器证书和名称，使用 Web PKI 根证书。节点可以显式配置 `skip-cert-verify`，检查结果会提示受影响节点数。 |
 
 Fake IP 只由打开的 DNS 监听产生。映射在进程内跨配置代保留，同一个地址在该进程内不会被分配给另一个域名。地址池耗尽返回失败，未知的 Fake IP 会被拒绝。应用需要使用此 DNS 端口才能消费 Fake IP。系统代理开关负责网络服务的 HTTP、HTTPS 和 SOCKS 代理设置。
 
-本期配置边界包括 TUN、透明代理、VMess、REALITY、Hysteria、TUIC、WireGuard、GeoIP、GeoSite、远程规则集、外部代理集合、插件、非 TCP 的节点传输、`dialer-proxy`、`respect-rules: true` 与 Shadowsocks 2022 多用户 iPSK。活跃的未支持字段会报错，界面图标等字段可省略。
+本期配置边界包括 TUN 整机劫持、透明代理、VMess、REALITY、Hysteria、TUIC、WireGuard、GeoSite、外部代理集合、插件、非 TCP 的节点传输、`dialer-proxy`、`respect-rules: true`、Shadowsocks 2022 多用户 iPSK，以及 `PROCESS-NAME`。`GEOIP,CN` 和 Surge 的 HTTPS `RULE-SET` 会在应用时下载并参与匹配。`hijack-dns` 不改系统路由，DNS 监听在 `127.0.0.1:1053`。`skip-proxy` 与 `tun-excluded-routes` 变成直连规则，并写入系统代理绕过列表。活跃的未支持字段会报错，界面图标等字段可省略。
 
 ### Surge 样例
 
-提供的样例严格检查识别出 **58 个 AnyTLS 节点、1 个直连别名、22 个手动组、33 条 RULE-SET、1 条 GEOIP 和 1 条 FINAL**。严格模式会报告远程规则集、GEOIP 和未支持的 General/Host 设置。只导入节点与策略组的选项可保留节点、组及直连引用，规则初始化为 `MATCH,REJECT`。实际转发需要选择全局组或编写要应用的规则。转换是预览操作，导入之后还要调用 Apply。
+提供的样例严格检查识别出 **58 个 AnyTLS 节点、1 个直连别名、22 个手动组、33 条 RULE-SET、1 条 GEOIP 和 1 条 FINAL**。严格模式保留这些规则。`RULE-SET` 在应用配置时按 HTTPS 地址下载，失败且没有缓存时不会替换正在运行的配置。只导入节点与策略组的选项可保留节点、组及直连引用，规则初始化为 `MATCH,REJECT`。转换是预览操作，导入之后还要调用 Apply。订阅里的 `#!MANAGED-CONFIG` 不会自动刷新。
 
 `examples/config.yaml` 是本机直连演示。`examples/config.full.yaml` 和 `examples/config.surge.conf` 是使用占位地址与凭据的语法示例。
 

@@ -183,8 +183,14 @@ fn convert_surge(text: &str, nodes_only: bool, report: &mut Inspection) -> Optio
     let mut rules = Vec::new();
     let mut root = Mapping::new();
     let mut hosts = Mapping::new();
+    let mut aliases = Mapping::new();
     let mut dns = Mapping::new();
     let mut general = HashSet::new();
+    let mut prelude = Vec::new();
+    let mut providers = Mapping::new();
+    let mut bypass = Vec::new();
+    let mut host_for_proxy = false;
+    let mut block_quic = false;
     let mut skipped = HashSet::new();
     let mut node_names = HashSet::new();
     let mut icon_count = 0;
@@ -235,8 +241,17 @@ fn convert_surge(text: &str, nodes_only: bool, report: &mut Inspection) -> Optio
                 Ok(())
             }
             "rule" => Ok(()),
-            "general" => row_general(row.text, &mut general, &mut root, &mut dns),
-            "host" => row_host(row.text, &mut hosts),
+            "general" => row_general(
+                row.text,
+                &mut general,
+                &mut root,
+                &mut dns,
+                &mut prelude,
+                &mut bypass,
+                &mut host_for_proxy,
+                &mut block_quic,
+            ),
+            "host" => row_host(row.text, &mut hosts, &mut aliases),
             "" => Err(Error::new("段标题之前有内容")),
             _ => Err(Error::new("该 Surge 配置段超出支持范围")),
         };
@@ -288,11 +303,16 @@ fn convert_surge(text: &str, nodes_only: bool, report: &mut Inspection) -> Optio
             "导入配置默认拒绝流量。请显式设置选路规则或切换到全局模式",
         );
     } else {
+        rules.extend(prelude.into_iter().map(Value::String));
+        if block_quic {
+            rules.push(Value::String("QUIC,REJECT".into()));
+        }
+        let mut used_names = HashSet::new();
         for row in rows
             .iter()
             .filter(|row| row.section.eq_ignore_ascii_case("rule"))
         {
-            match row_rule(row.text, &direct_aliases) {
+            match row_rule(row.text, &direct_aliases, &mut used_names, &mut providers) {
                 Ok(rule) => rules.push(Value::String(rule)),
                 Err(err) => report.add(
                     false,
@@ -331,7 +351,34 @@ fn convert_surge(text: &str, nodes_only: bool, report: &mut Inspection) -> Optio
     if !hosts.is_empty() {
         put(&mut root, "hosts", Value::Mapping(hosts));
     }
+    if !aliases.is_empty() {
+        put(&mut root, "host-aliases", Value::Mapping(aliases));
+    }
+    if host_for_proxy {
+        put(&mut root, "host-for-proxy", Value::Bool(true));
+    }
+    if !bypass.is_empty() {
+        put(
+            &mut root,
+            "proxy-bypass",
+            Value::Sequence(bypass.into_iter().map(Value::String).collect()),
+        );
+    }
+    if !providers.is_empty() {
+        put(&mut root, "rule-providers", Value::Mapping(providers));
+    }
     if !dns.is_empty() {
+        put(&mut dns, "enable", Value::Bool(true));
+        put(
+            &mut dns,
+            "listen",
+            Value::String("127.0.0.1:1053".into()),
+        );
+        put(
+            &mut dns,
+            "enhanced-mode",
+            Value::String("redir-host".into()),
+        );
         put(&mut root, "dns", Value::Mapping(dns));
     }
     match serde_yaml::to_string(&root) {
@@ -449,16 +496,21 @@ fn row_group(text: &str) -> Result<(Value, bool)> {
     Ok((Value::Mapping(group), icon))
 }
 
-fn row_rule(text: &str, aliases: &HashSet<String>) -> Result<String> {
+fn row_rule(
+    text: &str,
+    aliases: &HashSet<String>,
+    used_names: &mut HashSet<String>,
+    providers: &mut Mapping,
+) -> Result<String> {
     let mut fields = comma_fields(text)?;
     let Some(first) = fields.first_mut() else {
         bail!("空规则");
     };
     *first = first.to_ascii_uppercase();
-    if matches!(
-        first.as_str(),
-        "RULE-SET" | "DOMAIN-SET" | "GEOIP" | "GEOSITE"
-    ) {
+    if first == "RULE-SET" {
+        return rule_set(text, aliases, used_names, providers);
+    }
+    if first == "DOMAIN-SET" || first == "GEOSITE" {
         bail!("不支持 Surge {first}");
     }
     if first == "FINAL" {
@@ -481,11 +533,69 @@ fn row_rule(text: &str, aliases: &HashSet<String>) -> Result<String> {
     Ok(rule)
 }
 
+fn rule_set(
+    text: &str,
+    aliases: &HashSet<String>,
+    used_names: &mut HashSet<String>,
+    providers: &mut Mapping,
+) -> Result<String> {
+    let fields = comma_fields(text)?;
+    if fields.len() < 3 {
+        bail!("RULE-SET 需要地址和策略");
+    }
+    let url = fields[1].trim();
+    if !url.to_ascii_lowercase().starts_with("https://") {
+        bail!("RULE-SET 只接受 HTTPS 地址");
+    }
+    let policy = normalize_policy(fields[2].trim(), aliases);
+    let mut interval = 86_400u64;
+    for field in fields.iter().skip(3) {
+        let (key, value) = setting(field)?;
+        if key.eq_ignore_ascii_case("update-interval") {
+            interval = value.parse().map_err(|_| Error::new("update-interval 无效"))?;
+        } else {
+            bail!("RULE-SET 包含未支持的选项");
+        }
+    }
+    let mut name = url
+        .rsplit('/')
+        .next()
+        .unwrap_or("rules")
+        .split('?')
+        .next()
+        .unwrap_or("rules")
+        .trim_end_matches(".list")
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .take(48)
+        .collect::<String>();
+    if name.is_empty() {
+        name = "rules".into();
+    }
+    let base = name.clone();
+    let mut suffix = 2u32;
+    while !used_names.insert(name.clone()) {
+        name = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    let mut provider = Mapping::new();
+    put(&mut provider, "type", Value::String("http".into()));
+    put(&mut provider, "url", Value::String(url.into()));
+    put(&mut provider, "interval", Value::Number(interval.into()));
+    put(&mut provider, "policy", Value::String(policy.into()));
+    providers.insert(Value::String(name.clone()), Value::Mapping(provider));
+    Ok(format!("RULE-SET,{name},{policy}"))
+}
+
 fn row_general(
     text: &str,
     seen: &mut HashSet<String>,
     root: &mut Mapping,
     dns: &mut Mapping,
+    prelude: &mut Vec<String>,
+    bypass: &mut Vec<String>,
+    host_for_proxy: &mut bool,
+    block_quic: &mut bool,
 ) -> Result<()> {
     let (key, value) = setting(text)?;
     if !seen.insert(key.into()) {
@@ -497,13 +607,50 @@ fn row_general(
             "log-level",
             Value::String(if value == "notify" { "info" } else { value }.into()),
         ),
-        "dns-server" => {
-            let list = comma_fields(value)?
-                .into_iter()
-                .map(Value::String)
-                .collect();
+        "dns-server" | "encrypted-dns-server" => {
+            let mut list = dns
+                .get(Value::String("nameserver".into()))
+                .and_then(Value::as_sequence)
+                .cloned()
+                .unwrap_or_default();
+            let mut bootstrap = Vec::new();
+            for item in comma_fields(value)? {
+                if key == "dns-server" && item.parse::<IpAddr>().is_ok() {
+                    bootstrap.push(Value::String(item.clone()));
+                }
+                list.push(Value::String(item));
+            }
             put(dns, "nameserver", Value::Sequence(list));
+            if !bootstrap.is_empty() {
+                put(dns, "default-nameserver", Value::Sequence(bootstrap));
+            }
         }
+        "skip-proxy" | "tun-excluded-routes" => {
+            for item in comma_fields(value)? {
+                bypass.push(item.clone());
+                if let Some(rule) = direct_rule(&item) {
+                    prelude.push(rule);
+                }
+            }
+        }
+        "block-quic" => {
+            if value.eq_ignore_ascii_case("all") {
+                *block_quic = true;
+            } else if !value.eq_ignore_ascii_case("false") && value != "0" {
+                bail!("block-quic 目前只支持 all");
+            }
+        }
+        "hijack-dns" => {
+            if value.trim() != "*:53" && value.trim() != "0.0.0.0:53" {
+                bail!("hijack-dns 目前按 *:53 处理");
+            }
+        }
+        "use-local-host-item-for-proxy" => {
+            *host_for_proxy = value
+                .parse::<bool>()
+                .map_err(|_| Error::new("use-local-host-item-for-proxy 必须是布尔值"))?;
+        }
+        "proxy-test-url" => {}
         _ => {
             let name: String = key
                 .chars()
@@ -516,13 +663,40 @@ fn row_general(
     Ok(())
 }
 
-fn row_host(text: &str, hosts: &mut Mapping) -> Result<()> {
-    let (name, value) = setting(text)?;
-    if value.parse::<IpAddr>().is_err() {
-        bail!("Host 条目必须是单个 IP 地址");
+fn direct_rule(item: &str) -> Option<String> {
+    let item = item.trim();
+    if item.is_empty() {
+        return None;
     }
-    if hosts
-        .insert(Value::String(name.into()), Value::String(value.into()))
+    if item.parse::<ipnet::IpNet>().is_ok() {
+        let kind = if item.contains(':') { "IP-CIDR6" } else { "IP-CIDR" };
+        return Some(format!("{kind},{item},DIRECT,no-resolve"));
+    }
+    if let Some(suffix) = item.strip_prefix("*.") {
+        return Some(format!(
+            "DOMAIN-SUFFIX,{},DIRECT",
+            suffix.to_ascii_lowercase()
+        ));
+    }
+    if !item.contains('/') {
+        return Some(format!("DOMAIN,{},DIRECT", item.to_ascii_lowercase()));
+    }
+    None
+}
+
+fn row_host(text: &str, hosts: &mut Mapping, aliases: &mut Mapping) -> Result<()> {
+    let (name, value) = setting(text)?;
+    let key = Value::String(name.to_ascii_lowercase());
+    let value = value.to_ascii_lowercase();
+    let map = if value.parse::<IpAddr>().is_ok() {
+        hosts
+    } else if value.contains('.') && !value.contains('/') && !value.contains(' ') {
+        aliases
+    } else {
+        bail!("Host 条目必须是 IP 或域名");
+    };
+    if map
+        .insert(key, Value::String(value))
         .is_some()
     {
         bail!("Host 条目重复");
@@ -624,18 +798,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn surge_reports_unsupported_rules_and_requires_explicit_conversion() {
+    fn surge_keeps_rule_sets_without_printing_secrets() {
         let text = "[Proxy]\nJP=anytls,localhost,443,password=\"p,a\",tls=true\nD=direct\n\
                     [Proxy Group]\nAuto=select,JP,D,icon-url=https://example.test/i\n\
+                    [General]\nskip-proxy = 10.0.0.0/8, *.local\nblock-quic = all\n\
+                    [Host]\nnode.example=real.example\n\
                     [Rule]\nRULE-SET,https://example.test/private?token=secret,Auto\nGEOIP,CN,D\nFINAL,Auto";
         let strict = inspect(text, Format::Auto, false);
-        assert!(!strict.applicable);
-        assert_eq!(strict.diagnostics.iter().filter(|d| !d.warning).count(), 2);
+        assert!(strict.applicable, "{:?}", strict.diagnostics);
         assert!(!format!("{:?}", strict.diagnostics).contains("secret"));
-        let converted = inspect(text, Format::Auto, true);
-        assert!(converted.applicable, "{:?}", converted.diagnostics);
-        let config = parse_config(&converted.yaml.unwrap()).unwrap();
-        assert_eq!(config.groups[0].proxies, ["JP", "DIRECT"]);
-        assert_eq!(config.rules[0].target(), "REJECT");
+        let config = parse_config(&strict.yaml.unwrap()).unwrap();
+        assert!(config.rules.iter().any(|rule| rule.text().starts_with("QUIC,")));
+        assert!(config.rules.iter().any(|rule| rule.text().starts_with("RULE-SET,")));
+        assert!(config.host_for_proxy || config.host_aliases.contains_key("node.example"));
+        assert_eq!(config.host_aliases.get("node.example").map(String::as_str), Some("real.example"));
+        let nodes_only = inspect(text, Format::Auto, true);
+        assert!(nodes_only.applicable, "{:?}", nodes_only.diagnostics);
+        let nodes = parse_config(&nodes_only.yaml.unwrap()).unwrap();
+        assert_eq!(nodes.groups[0].proxies, ["JP", "DIRECT"]);
+        assert_eq!(nodes.rules[0].target(), "REJECT");
     }
 }
