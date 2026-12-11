@@ -1087,6 +1087,7 @@ dependencies = [
  "rand",
  "rcgen",
  "rustls",
+ "serde_yaml_ng",
  "sha1",
  "sha2",
  "tokio",

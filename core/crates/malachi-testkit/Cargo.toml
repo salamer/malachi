@@ -11,6 +11,10 @@ description = "Independent client that exercises the Malachi kernel"
 name = "malachi-testkit"
 path = "src/main.rs"
 
+[[bin]]
+name = "malachi-live"
+path = "src/live.rs"
+
 [dependencies]
 malachi-core = { path = "../malachi-core" }
 malachi-ffi = { path = "../malachi-ffi" }
@@ -26,4 +30,5 @@ sha1 = "0.11"
 hex = "0.4"
 rand = "0.10"
 prost = "0.14"
+serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
 libc = "0.2"

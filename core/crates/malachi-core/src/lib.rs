@@ -19,6 +19,7 @@ pub mod system_proxy;
 pub mod tlsutil;
 
 pub use engine::Engine;
+pub use ruleset::provider_cache_name;
 pub use error::{Error, ErrorKind, Result};
 pub use snapshot::{CoreEvent, StateSnap};
 

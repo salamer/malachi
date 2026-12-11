@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -22,23 +23,48 @@ const CN_URLS: &[&str] = &[
 pub async fn hydrate(config: &mut Config, dir: &Path) -> Result<()> {
     let rules_dir = dir.join("rules");
     let _ = fs::create_dir_all(&rules_dir).await;
+    let jobs: Vec<_> = config
+        .rule_providers
+        .iter()
+        .map(|(name, provider)| (name.clone(), provider.clone()))
+        .collect();
+    let limit = Arc::new(tokio::sync::Semaphore::new(6));
+    let mut pending = Vec::with_capacity(jobs.len());
+    for (name, provider) in jobs {
+        let limit = limit.clone();
+        let rules_dir = rules_dir.clone();
+        pending.push(tokio::spawn(async move {
+            let _permit = limit.acquire().await;
+            let loaded = read_provider(&name, &provider, &rules_dir).await;
+            (name, provider.policy, loaded)
+        }));
+    }
     let mut compiled = HashMap::new();
     let mut total = 0usize;
     let mut skipped = 0usize;
-    for (name, provider) in &config.rule_providers {
-        let (body, fresh) = read_provider(name, provider, &rules_dir).await?;
-        let (rules, skip) = parse_list(&body, &provider.policy)?;
-        skipped += skip;
-        total += rules.len();
-        if total > MAX_COMPILED {
-            bail!("规则集展开后超过 {MAX_COMPILED} 条");
+    let mut failed = Vec::new();
+    for job in pending {
+        let (name, policy, loaded) = job
+            .await
+            .map_err(|_| Error::new("规则集下载任务中断"))?;
+        match loaded {
+            Ok((body, fresh)) => {
+                store(
+                    config,
+                    &mut compiled,
+                    &mut total,
+                    &mut skipped,
+                    name,
+                    &policy,
+                    &body,
+                    fresh,
+                )?;
+            }
+            Err(err) => failed.push((name, policy, err)),
         }
-        if !fresh {
-            config
-                .warnings
-                .push(format!("规则集 {name} 使用了上次缓存"));
-        }
-        compiled.insert(name.clone(), rules);
+    }
+    if !failed.is_empty() {
+        recover(config, &rules_dir, &mut compiled, &mut total, &mut skipped, failed).await?;
     }
     if skipped > 0 {
         config
@@ -63,8 +89,138 @@ pub async fn hydrate(config: &mut Config, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn store(
+    config: &mut Config,
+    compiled: &mut HashMap<String, Vec<Rule>>,
+    total: &mut usize,
+    skipped: &mut usize,
+    name: String,
+    policy: &str,
+    body: &str,
+    fresh: bool,
+) -> Result<()> {
+    let (rules, skip) = parse_list(body, policy)?;
+    *skipped += skip;
+    *total += rules.len();
+    if *total > MAX_COMPILED {
+        bail!("规则集展开后超过 {MAX_COMPILED} 条");
+    }
+    if !fresh {
+        config
+            .warnings
+            .push(format!("规则集 {name} 使用了上次缓存"));
+    }
+    compiled.insert(name, rules);
+    Ok(())
+}
+
+async fn recover(
+    config: &mut Config,
+    dir: &Path,
+    compiled: &mut HashMap<String, Vec<Rule>>,
+    total: &mut usize,
+    skipped: &mut usize,
+    failed: Vec<(String, String, Error)>,
+) -> Result<()> {
+    let runtime = crate::runtime::Runtime::compile(config, &HashMap::new())?;
+    let dns = Arc::new(crate::dns::DnsEngine::new(
+        runtime.dns.clone(),
+        Arc::default(),
+    ));
+    let nodes: Vec<_> = runtime.proxy_order.iter().take(3).cloned().collect();
+    if nodes.is_empty() {
+        return Err(failed
+            .into_iter()
+            .next()
+            .map(|(_, _, err)| err)
+            .unwrap_or_else(|| Error::new("规则集下载失败")));
+    }
+    let mut via = None;
+    for (name, policy, err) in failed {
+        let provider = config
+            .rule_providers
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| Error::new(format!("规则集 {name} 缺少地址")))?;
+        let mut last = err;
+        let mut body = None;
+        let candidates: Vec<String> = via.iter().cloned().chain(nodes.iter().cloned()).collect();
+        let mut seen = std::collections::HashSet::new();
+        for node in candidates {
+            if !seen.insert(node.clone()) {
+                continue;
+            }
+            match fetch_via_node(&runtime, &dns, &node, &provider.url).await {
+                Ok(text) => {
+                    via = Some(node);
+                    body = Some(text);
+                    break;
+                }
+                Err(error) => last = error,
+            }
+        }
+        let Some(text) = body else {
+            return Err(Error::new(format!(
+                "规则集 {name}（{}）下载失败：{}",
+                url_host(&provider.url),
+                last.message
+            )));
+        };
+        let _ = fs::write(dir.join(provider_cache_name(&name, &provider.url)), &text).await;
+        config
+            .warnings
+            .push(format!("规则集 {name} 直连下载失败，已改经代理节点获取"));
+        store(
+            config,
+            compiled,
+            total,
+            skipped,
+            name,
+            &policy,
+            &text,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+async fn fetch_via_node(
+    runtime: &crate::runtime::Runtime,
+    dns: &Arc<crate::dns::DnsEngine>,
+    node: &str,
+    url: &str,
+) -> Result<String> {
+    use tokio::io::AsyncWriteExt;
+
+    let parsed = url::Url::parse(url).map_err(|_| Error::new("规则地址无效"))?;
+    let host = parsed.host_str().unwrap_or_default().to_string();
+    let port = parsed.port().unwrap_or(443);
+    let target = crate::addr::Target::new(crate::addr::parse_host(&host)?, port);
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(20),
+        crate::runtime::dial_tcp_leaf(runtime, dns, node, &target),
+    )
+    .await
+    .map_err(|_| Error::new("经节点下载超时"))??;
+    let mut tls = tokio_rustls::TlsConnector::from(crate::tlsutil::client_config(false, &[])?)
+        .connect(crate::tlsutil::server_name(&host)?, tcp)
+        .await?;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        crate::httputil::request_path(&parsed),
+        crate::httputil::http_authority(&parsed),
+        concat!("Malachi/", env!("CARGO_PKG_VERSION"))
+    );
+    tls.write_all(request.as_bytes()).await?;
+    let reply = crate::httputil::read_http_response(&mut tls, Some(MAX_FILE)).await?;
+    if reply.status != 200 {
+        bail!("经节点下载返回 HTTP {}", reply.status);
+    }
+    String::from_utf8(reply.body).map_err(|_| Error::new("规则集不是 UTF-8"))
+}
+
 async fn read_provider(name: &str, provider: &RuleProvider, dir: &Path) -> Result<(String, bool)> {
-    let path = dir.join(format!("{}.list", hex_name(name, &provider.url)));
+    let path = dir.join(provider_cache_name(name, &provider.url));
     if let Ok(meta) = fs::metadata(&path).await
         && let Ok(modified) = meta.modified()
         && modified.elapsed().unwrap_or(Duration::MAX) < provider.interval
@@ -73,27 +229,43 @@ async fn read_provider(name: &str, provider: &RuleProvider, dir: &Path) -> Resul
     {
         return Ok((text, true));
     }
-    match fetch_https_body(
-        &provider.url,
-        concat!("Malachi/", env!("CARGO_PKG_VERSION")),
-        MAX_FILE,
-    )
-    .await
-    {
-        Ok(bytes) => {
-            let text = String::from_utf8(bytes).map_err(|_| Error::new(format!("规则集 {name} 不是 UTF-8")))?;
-            let _ = fs::write(&path, &text).await;
-            Ok((text, true))
-        }
-        Err(err) => {
-            if let Ok(text) = fs::read_to_string(&path).await
-                && !text.is_empty()
-            {
-                return Ok((text, false));
+    let mut last = Error::new(format!("规则集 {name} 下载失败"));
+    for _ in 0..2 {
+        match fetch_https_body(
+            &provider.url,
+            concat!("Malachi/", env!("CARGO_PKG_VERSION")),
+            MAX_FILE,
+        )
+        .await
+        {
+            Ok(bytes) => {
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| Error::new(format!("规则集 {name} 不是 UTF-8")))?;
+                let _ = fs::write(&path, &text).await;
+                return Ok((text, true));
             }
-            Err(err)
+            Err(err) => last = err,
         }
     }
+    if let Ok(text) = fs::read_to_string(&path).await
+        && !text.is_empty()
+    {
+        return Ok((text, false));
+    }
+    Err(Error::new(format!(
+        "规则集 {name}（{}）下载失败：{}",
+        url_host(&provider.url),
+        last.message
+    )))
+}
+
+fn url_host(url: &str) -> &str {
+    url.split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url)
 }
 
 async fn load_cn(dir: &Path) -> Result<GeoIpCn> {
@@ -120,7 +292,13 @@ async fn load_cn(dir: &Path) -> Result<GeoIpCn> {
                 let _ = fs::write(&path, &text).await;
                 return Ok(parsed);
             }
-            Err(err) => last = err,
+            Err(err) => {
+                last = Error::new(format!(
+                    "中国 IP 段（{}）下载失败：{}",
+                    url_host(url),
+                    err.message
+                ))
+            }
         }
     }
     Err(last)
@@ -214,10 +392,13 @@ mod tests {
         let (rules, skipped) = parse_list(text, "Proxies").unwrap();
         assert_eq!(skipped, 1);
         assert_eq!(rules.len(), 3);
-        assert_eq!(rules.len(), 3);
         assert_eq!(rules[0].target(), "Proxies");
         assert!(rules.iter().any(|rule| rule.text().contains("USER-AGENT")));
     }
+}
+
+pub fn provider_cache_name(name: &str, url: &str) -> String {
+    format!("{}.list", hex_name(name, url))
 }
 
 fn hex_name(name: &str, url: &str) -> String {
