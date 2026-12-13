@@ -55,14 +55,9 @@ impl TrojanUdp {
                 }
             };
             let download = async {
-                loop {
-                    match read_packet(&mut reader).await {
-                        Ok(packet) => {
-                            if incoming_tx.send(packet).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
+                while let Ok(packet) = read_packet(&mut reader).await {
+                    if incoming_tx.send(packet).await.is_err() {
+                        break;
                     }
                 }
             };

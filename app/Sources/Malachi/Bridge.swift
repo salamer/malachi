@@ -1,4 +1,9 @@
+import CMalachi
+#if canImport(Darwin)
 import Darwin
+#else
+import Glibc
+#endif
 import Foundation
 
 struct ListenPatch: Sendable {
@@ -28,8 +33,8 @@ enum Command: Sendable {
 
 enum RequestKind: Sendable {
     case hello
-    case inspect(name: String, source: String, nodesOnly: Bool)
-    case apply(name: String, text: String, startAfter: Bool)
+    case inspect(name: String, source: String, nodesOnly: Bool, refresh: RefreshContext?)
+    case apply(name: String, text: String, startAfter: Bool, listen: ListenPatch?, save: Bool)
     case start
     case stop
     case mode
@@ -38,14 +43,15 @@ enum RequestKind: Sendable {
     case close
     case systemProxy
     case state(resync: Bool)
-    case fetch
+    case fetch(file: String, refresh: RefreshContext?)
+    case live
     case logLevel
     case page(section: Malachi_V2_Section, replace: Bool, group: String)
     case events
 }
 
 struct Inbound: Sendable {
-    var batch: Data
+    var batch: Malachi_V2_PollBatch
     var kinds: [UInt64: RequestKind]
 }
 
@@ -56,9 +62,9 @@ final class MalachiBridge: @unchecked Sendable {
     private var source: DispatchSourceRead?
     private var nextID: UInt64 = 0
     private var kinds: [UInt64: RequestKind] = [:]
-    var onInbound: (@Sendable (Inbound) -> Void)?
-    var onReady: (@Sendable () -> Void)?
-    var onFault: (@Sendable (String) -> Void)?
+    var onInbound: (@MainActor @Sendable (Inbound) -> Void)?
+    var onReady: (@MainActor @Sendable () -> Void)?
+    var onFault: (@MainActor @Sendable (String) -> Void)?
 
     func open(dataDirectory: String) {
         queue.async { [self] in
@@ -80,7 +86,7 @@ final class MalachiBridge: @unchecked Sendable {
             self.fd = fd
             let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: self.queue)
             source.setEventHandler { [self] in
-                self.deliver(self.drain())
+                self.deliverReadyBatches()
             }
             source.resume()
             self.source = source
@@ -107,7 +113,7 @@ final class MalachiBridge: @unchecked Sendable {
             if let source = self.source {
                 let fd = self.fd
                 source.setCancelHandler {
-                    if fd >= 0 { Darwin.close(fd) }
+                    if fd >= 0 { _ = close(fd) }
                     withExtendedLifetime(source) {}
                     sem.signal()
                 }
@@ -149,9 +155,10 @@ final class MalachiBridge: @unchecked Sendable {
         }
         if code == -3, attempts < 5 {
             deliver(drain())
-            queue.async {
-                self.enqueue(command, ifGeneration: ifGeneration, kind: kind, attempts: attempts + 1)
-            }
+            // Keep FIFO order. The separate Rust runtime can make progress while
+            // this serial bridge backs off for at most 31 ms in total.
+            usleep(UInt32(1 << attempts) * 1000)
+            enqueue(command, ifGeneration: ifGeneration, kind: kind, attempts: attempts + 1)
             return
         }
         fault(statusText(code))
@@ -185,9 +192,22 @@ final class MalachiBridge: @unchecked Sendable {
         }
     }
 
+    private let batchLimit = 16
+
+    private func deliverReadyBatches() {
+        guard source != nil, handle != 0 else { return }
+        let batches = drain()
+        deliver(batches)
+        // Yield to pending commands, then finish polling even if the FD stays
+        // readable and the dispatch source coalesces additional wakeups.
+        if batches.count == batchLimit {
+            queue.async { [weak self] in self?.deliverReadyBatches() }
+        }
+    }
+
     private func drain() -> [Data] {
         var batches: [Data] = []
-        while true {
+        while batches.count < batchLimit {
             var pointer: UnsafePointer<UInt8>?
             var length = 0
             let code = malachi_poll(handle, &pointer, &length)
@@ -215,7 +235,7 @@ final class MalachiBridge: @unchecked Sendable {
                     matched[reply.requestID] = kind
                 }
             }
-            let inbound = Inbound(batch: batch, kinds: matched)
+            let inbound = Inbound(batch: decoded, kinds: matched)
             DispatchQueue.main.async {
                 self.onInbound?(inbound)
             }
@@ -320,30 +340,3 @@ private func statusText(_ code: Int32) -> String {
     default: "原生桥返回 \(code)"
     }
 }
-
-@_silgen_name("malachi_abi_version")
-private func malachi_abi_version() -> UInt32
-
-@_silgen_name("malachi_open")
-private func malachi_open(
-    _ dataDir: UnsafePointer<UInt8>?,
-    _ len: Int,
-    _ handle: UnsafeMutablePointer<UInt64>,
-    _ wakeupFD: UnsafeMutablePointer<Int32>
-) -> Int32
-
-@_silgen_name("malachi_submit")
-private func malachi_submit(_ handle: UInt64, _ bytes: UnsafePointer<UInt8>?, _ len: Int) -> Int32
-
-@_silgen_name("malachi_poll")
-private func malachi_poll(
-    _ handle: UInt64,
-    _ bytes: UnsafeMutablePointer<UnsafePointer<UInt8>?>,
-    _ len: UnsafeMutablePointer<Int>
-) -> Int32
-
-@_silgen_name("malachi_free")
-private func malachi_free(_ bytes: UnsafePointer<UInt8>?, _ len: Int)
-
-@_silgen_name("malachi_close")
-private func malachi_close(_ handle: UInt64) -> Int32

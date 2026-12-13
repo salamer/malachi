@@ -88,7 +88,7 @@ pub async fn run(
                 mailbox.reply(reply, input, output);
             });
         } else {
-            let result = AssertUnwindSafe(control(&engine, &mailbox, command))
+            let result = AssertUnwindSafe(control(&engine, &mailbox, command, &cancel))
                 .catch_unwind()
                 .await;
             let generation = engine.generation();
@@ -156,7 +156,12 @@ fn make_job(engine: Arc<Engine>, command: Cmd) -> impl Future<Output = Result<Bo
     }
 }
 
-async fn control(engine: &Arc<Engine>, mailbox: &Mailbox, command: Cmd) -> Result<Body> {
+async fn control(
+    engine: &Arc<Engine>,
+    mailbox: &Mailbox,
+    command: Cmd,
+    cancel: &CancellationToken,
+) -> Result<Body> {
     let state = match command {
         Cmd::Hello(_) => {
             return Ok(Body::Hello(pb::Hello {
@@ -173,7 +178,7 @@ async fn control(engine: &Arc<Engine>, mailbox: &Mailbox, command: Cmd) -> Resul
         Cmd::Apply(req) => {
             let listen = req.listen.map(listen_override).transpose()?;
             engine
-                .apply_owned(req.yaml, req.profile_name, listen)
+                .apply_cancellable(req.yaml, req.profile_name, listen, cancel)
                 .await?
         }
         Cmd::GetState(_) => engine.state(),

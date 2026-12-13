@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
-use futures_util::future::join_all;
+use futures_util::{StreamExt, stream};
 use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
@@ -17,8 +17,6 @@ use crate::runtime;
 use crate::snapshot::{CoreEvent, DelaySnap};
 use crate::tlsutil::{client_config, connect_host, server_name};
 use crate::{Error, ErrorKind, Result, bail};
-
-const PROBE_URL: &str = "http://www.gstatic.com/generate_204";
 
 #[derive(Default)]
 pub struct Probes {
@@ -37,6 +35,8 @@ impl Probes {
     }
 }
 
+type ProbePage = Result<(Vec<DelaySnap>, Option<usize>)>;
+
 impl Engine {
     pub fn probe_generation(
         self: &Arc<Self>,
@@ -45,10 +45,7 @@ impl Engine {
         timeout_ms: u32,
         offset: usize,
         limit: usize,
-    ) -> Result<(
-        u64,
-        impl Future<Output = Result<(Vec<DelaySnap>, Option<usize>)>> + Send + use<>,
-    )> {
+    ) -> Result<(u64, impl Future<Output = ProbePage> + Send + use<>)> {
         let config = self.require_active()?.config.clone();
         let generation = config.id;
         let engine = self.clone();
@@ -62,7 +59,10 @@ impl Engine {
             } else {
                 return Err(Error::with_kind(ErrorKind::NotFound, "没有该节点或策略组"));
             };
-            let url = parse_web_url(if url.is_empty() { PROBE_URL } else { &url }, false)?;
+            let group = config.runtime.groups.get(&target);
+            let default_url =
+                group.map_or(config.runtime.probe_url.as_str(), |g| g.config.url.as_str());
+            let url = parse_web_url(if url.is_empty() { default_url } else { &url }, false)?;
             let timeout_ms = if timeout_ms == 0 { 5000 } else { timeout_ms };
             if !(100..=30000).contains(&timeout_ms) {
                 bail!("测试超时应为 100 至 30000 毫秒");
@@ -75,7 +75,7 @@ impl Engine {
                     page,
                     &url,
                     Duration::from_millis(timeout_ms.into()),
-                    &[],
+                    group.map_or(&[][..], |g| g.config.expected_status.as_slice()),
                 )
                 .await;
             let next = (offset.saturating_add(limit) < members.len()).then_some(offset + limit);
@@ -173,17 +173,22 @@ impl Engine {
         expiry: Duration,
         expected: &[u16],
     ) -> Vec<DelaySnap> {
-        let mut samples = Vec::with_capacity(names.len());
-        for batch in names.chunks(6) {
-            let mut work = Vec::with_capacity(batch.len());
-            for name in batch {
-                if name != "REJECT" {
-                    work.push(self.probe_one(config, name, url, expiry, expected));
-                }
+        // Replace a finished probe immediately. Sorting restores profile order,
+        // which matters for fallback even when a later node responded first.
+        let mut jobs = Vec::with_capacity(names.len());
+        for (i, name) in names.iter().enumerate() {
+            if name != "REJECT" {
+                jobs.push(
+                    async move { (i, self.probe_one(config, name, url, expiry, expected).await) },
+                );
             }
-            samples.extend(join_all(work).await);
         }
-        samples
+        let mut done = stream::iter(jobs)
+            .buffer_unordered(12)
+            .collect::<Vec<_>>()
+            .await;
+        done.sort_unstable_by_key(|(i, _)| *i);
+        done.into_iter().map(|(_, sample)| sample).collect()
     }
 
     async fn probe_one(

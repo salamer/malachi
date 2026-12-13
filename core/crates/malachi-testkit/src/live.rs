@@ -5,11 +5,11 @@ use std::env;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use malachi_core::Engine;
 use malachi_core::config::ListenOverride;
 use malachi_core::profile::{Format, inspect};
 use malachi_core::snapshot::ConnectionSnap;
 use malachi_core::tlsutil::client_config;
-use malachi_core::Engine;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -74,27 +74,11 @@ async fn run(path: &std::ffi::OsStr) -> Result<(), String> {
         allow_lan: Some(false),
     };
     let started = Instant::now();
-    let mut deferred: Vec<(String, String)> = Vec::new();
-    if let Err(err) = engine.apply(&yaml, "live", Some(listen.clone())).await {
-        let message = err.to_string();
-        if !message.contains("www.naiixi.com") {
-            return Err(clean(&message));
-        }
-        println!("直接下载失败: {}", clean(&message));
-        let (reduced, missing) = without_host(&yaml, "www.naiixi.com")?;
-        deferred = missing;
-        println!(
-            "本机连不上 www.naiixi.com，先加载其余规则集，再用节点重试 {} 个",
-            deferred.len()
-        );
-        for (name, _) in &deferred {
-            println!("  暂缓 {name}");
-        }
-        engine
-            .apply(&reduced, "live", Some(listen.clone()))
-            .await
-            .map_err(|err| clean(&err.to_string()))?;
-    }
+    // The engine owns recovery and cache validation. Never exercise a partial policy list.
+    engine
+        .apply(&yaml, "live", Some(listen))
+        .await
+        .map_err(|e| clean(&e.message))?;
     engine.start().await.map_err(|err| err.to_string())?;
     let state = engine.state();
     println!(
@@ -111,7 +95,7 @@ async fn run(path: &std::ffi::OsStr) -> Result<(), String> {
         println!("  日志: {}", clean(&log.message));
     }
 
-    println!("测速: http://www.gstatic.com/generate_204 ，超时 8s");
+    println!("按当前配置测速，超时 8 秒");
     let (_generation, task) = engine
         .probe_generation(String::new(), String::new(), 8000, 0, 64)
         .map_err(|err| err.to_string())?;
@@ -122,13 +106,12 @@ async fn run(path: &std::ffi::OsStr) -> Result<(), String> {
     summarize_delay(&samples);
     if let Ok((_generation, task)) =
         engine.probe_generation("DIRECT".into(), String::new(), 8000, 0, 1)
+        && let Ok((direct, _)) = task.await
     {
-        if let Ok((direct, _)) = task.await {
-            for item in direct {
-                match item.delay_ms {
-                    Some(ms) => println!("  直连测速: {ms} ms"),
-                    None => println!("  直连测速失败: {}", clean(&item.error)),
-                }
+        for item in direct {
+            match item.delay_ms {
+                Some(ms) => println!("  直连测速: {ms} ms"),
+                None => println!("  直连测速失败: {}", clean(&item.error)),
             }
         }
     }
@@ -149,44 +132,6 @@ async fn run(path: &std::ffi::OsStr) -> Result<(), String> {
     println!("已将 Proxies 切到最快节点 {best_name} ({best_ms} ms)");
 
     let mut failed = 0;
-    if !deferred.is_empty() {
-        let mut saved = 0usize;
-        for (name, url) in &deferred {
-            match fetch_through(mixed, url).await {
-                Ok(body) if rule_text(&body) => {
-                    let file = dir
-                        .join("rules")
-                        .join(malachi_core::provider_cache_name(name, url));
-                    if let Some(parent) = file.parent() {
-                        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-                    }
-                    std::fs::write(&file, &body).map_err(|err| err.to_string())?;
-                    saved += 1;
-                    println!("经代理取回规则集 {name}，{} 字节", body.len());
-                }
-                Ok(_) => println!("经代理取回的 {name} 不是规则列表"),
-                Err(err) => println!("经代理仍无法下载 {name}: {}", clean(&err)),
-            }
-        }
-        if saved == deferred.len() {
-            engine
-                .apply(&yaml, "live", Some(listen))
-                .await
-                .map_err(|err| clean(&err.to_string()))?;
-            engine
-                .select("Proxies", &best_name)
-                .await
-                .map_err(|err| clean(&err.to_string()))?;
-            println!("已用取回的规则集重新应用完整配置");
-        } else {
-            println!(
-                "完整配置仍缺 {} 个规则集，后续检查用其余规则",
-                deferred.len() - saved
-            );
-            failed += 1;
-        }
-    }
-
     failed += check(
         "HTTP 隧道访问 gstatic",
         http_get(mixed, "www.gstatic.com", 80, "/generate_204").await,
@@ -303,17 +248,14 @@ async fn check(
     let snap = latest(engine, host);
     let route = snap
         .as_ref()
-        .map(|item| {
-            format!(
-                "规则={} 策略={} 出站={}",
-                item.rule, item.policy, item.leaf
-            )
-        })
+        .map(|item| format!("规则={} 策略={} 出站={}", item.rule, item.policy, item.leaf))
         .unwrap_or_else(|| "没有连接记录".into());
     let route_ok = match expect {
         Expect::Ignore => true,
         Expect::Direct => snap.as_ref().is_some_and(is_direct),
-        Expect::Proxied => snap.as_ref().is_some_and(|item| !is_direct(item) && item.leaf != "REJECT"),
+        Expect::Proxied => snap
+            .as_ref()
+            .is_some_and(|item| !is_direct(item) && item.leaf != "REJECT"),
         Expect::Reject => snap
             .as_ref()
             .is_some_and(|item| item.leaf == "REJECT" || item.policy == "REJECT"),
@@ -336,8 +278,6 @@ async fn check(
 
 fn is_direct(item: &ConnectionSnap) -> bool {
     item.leaf == "DIRECT"
-        || item.policy == "DIRECT"
-        || item.policy.contains("Direct")
 }
 
 fn latest(engine: &Engine, host: &str) -> Option<ConnectionSnap> {
@@ -370,7 +310,8 @@ fn summarize_delay(samples: &[malachi_core::snapshot::DelaySnap]) {
             "  {region}: {}/{} 成功，最快 {}，中位 {}",
             ok.len(),
             rows.len(),
-            min.map(|ms| format!("{ms} ms")).unwrap_or_else(|| "-".into()),
+            min.map(|ms| format!("{ms} ms"))
+                .unwrap_or_else(|| "-".into()),
             median
                 .map(|ms| format!("{ms} ms"))
                 .unwrap_or_else(|| "-".into())
@@ -385,7 +326,10 @@ fn summarize_delay(samples: &[malachi_core::snapshot::DelaySnap]) {
     for (ms, name) in ranked.iter().take(5) {
         println!("    {name}  {ms} ms");
     }
-    let failed: Vec<_> = samples.iter().filter(|item| item.delay_ms.is_none()).collect();
+    let failed: Vec<_> = samples
+        .iter()
+        .filter(|item| item.delay_ms.is_none())
+        .collect();
     if !failed.is_empty() {
         println!("  测速失败 {} 个:", failed.len());
         for item in failed.iter().take(12) {
@@ -462,10 +406,13 @@ async fn socks_open(port: u16, host: &str, dest: u16) -> Result<String, String> 
 }
 
 async fn socks_connect(port: u16, host: &str, dest: u16) -> Result<TcpStream, String> {
-    let mut stream = timeout(Duration::from_secs(20), TcpStream::connect(("127.0.0.1", port)))
-        .await
-        .map_err(|_| "连接本地代理超时")?
-        .map_err(|err| err.to_string())?;
+    let mut stream = timeout(
+        Duration::from_secs(20),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .map_err(|_| "连接本地代理超时")?
+    .map_err(|err| err.to_string())?;
     stream
         .write_all(&[5, 1, 0])
         .await
@@ -478,7 +425,10 @@ async fn socks_connect(port: u16, host: &str, dest: u16) -> Result<TcpStream, St
     let mut req = vec![5, 1, 0, 3, host.len() as u8];
     req.extend_from_slice(host.as_bytes());
     req.extend_from_slice(&dest.to_be_bytes());
-    stream.write_all(&req).await.map_err(|err| err.to_string())?;
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|err| err.to_string())?;
     let mut head = [0u8; 4];
     timeout(Duration::from_secs(20), stream.read_exact(&mut head))
         .await
@@ -509,7 +459,14 @@ async fn socks_connect(port: u16, host: &str, dest: u16) -> Result<TcpStream, St
 }
 
 async fn socks_dns(port: u16, host: &str, dest: u16) -> Result<String, String> {
-    let payload = socks_udp(port, host, dest, &dns_wire("example.com"), Duration::from_secs(12)).await?;
+    let payload = socks_udp(
+        port,
+        host,
+        dest,
+        &dns_wire("example.com"),
+        Duration::from_secs(12),
+    )
+    .await?;
     if payload.len() < 12 {
         return Err("DNS 回包过短".into());
     }
@@ -646,7 +603,7 @@ fn dns_wire(name: &str) -> Vec<u8> {
 }
 
 async fn read_status(stream: &mut (impl AsyncReadExt + Unpin)) -> Result<u16, String> {
-    let status = timeout(Duration::from_secs(20), async {
+    timeout(Duration::from_secs(20), async {
         let line = read_line(stream).await?;
         let text = String::from_utf8_lossy(&line);
         let status = text
@@ -663,8 +620,7 @@ async fn read_status(stream: &mut (impl AsyncReadExt + Unpin)) -> Result<u16, St
         Ok(status)
     })
     .await
-    .map_err(|_| "读取状态行超时".to_string())?;
-    status
+    .map_err(|_| "读取状态行超时".to_string())?
 }
 
 async fn read_line(stream: &mut (impl AsyncReadExt + Unpin)) -> Result<Vec<u8>, String> {
@@ -695,94 +651,16 @@ async fn free_udp() -> Result<u16, String> {
     Ok(socket.local_addr().map_err(|err| err.to_string())?.port())
 }
 
-fn without_host(yaml: &str, host: &str) -> Result<(String, Vec<(String, String)>), String> {
-    let mut root: serde_yaml::Value =
-        serde_yaml::from_str(yaml).map_err(|err| err.to_string())?;
-    let map = root.as_mapping_mut().ok_or("配置不是映射")?;
-    let mut dropped = Vec::new();
-    if let Some(providers) = map
-        .get_mut(serde_yaml::Value::String("rule-providers".into()))
-        .and_then(serde_yaml::Value::as_mapping_mut)
-    {
-        let keys: Vec<_> = providers.keys().cloned().collect();
-        for key in keys {
-            let url = providers
-                .get(&key)
-                .and_then(serde_yaml::Value::as_mapping)
-                .and_then(|item| item.get(serde_yaml::Value::String("url".into())))
-                .and_then(serde_yaml::Value::as_str)
-                .unwrap_or("");
-            if url.contains(host) {
-                dropped.push((
-                    key.as_str().unwrap_or("rules").to_string(),
-                    url.to_string(),
-                ));
-                providers.remove(&key);
-            }
-        }
-    }
-    if let Some(rules) = map
-        .get_mut(serde_yaml::Value::String("rules".into()))
-        .and_then(serde_yaml::Value::as_sequence_mut)
-    {
-        rules.retain(|rule| {
-            let text = rule.as_str().unwrap_or("");
-            !dropped
-                .iter()
-                .any(|(name, _)| text.starts_with(&format!("RULE-SET,{name},")))
-        });
-    }
-    let text = serde_yaml::to_string(&root).map_err(|err| err.to_string())?;
-    Ok((text, dropped))
-}
-
-async fn fetch_through(port: u16, url: &str) -> Result<Vec<u8>, String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or("规则地址不是 HTTPS")?;
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let host = host.split(':').next().unwrap_or(host);
-    let tcp = socks_connect(port, host, 443).await?;
-    let config = client_config(false, &[]).map_err(|err| err.to_string())?;
-    let name = ServerName::try_from(host.to_string()).map_err(|_| "SNI 无效")?;
-    let mut tls = timeout(
-        Duration::from_secs(20),
-        tokio_rustls::TlsConnector::from(config).connect(name, tcp),
-    )
-    .await
-    .map_err(|_| "经代理连接规则地址超时".to_string())?
-    .map_err(|err| format!("TLS: {err}"))?;
-    let request = format!(
-        "GET /{path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Malachi\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-    );
-    tls.write_all(request.as_bytes())
-        .await
-        .map_err(|err| err.to_string())?;
-    let response = malachi_core::httputil::read_http_response(&mut tls, Some(4 * 1024 * 1024))
-        .await
-        .map_err(|err| err.to_string())?;
-    if response.status != 200 {
-        return Err(format!("HTTP {}", response.status));
-    }
-    Ok(response.body)
-}
-
-fn rule_text(body: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(body);
-    !text.contains("<html")
-        && (text.contains("DOMAIN") || text.contains("IP-CIDR") || text.contains("USER-AGENT"))
-}
-
 fn clean(text: &str) -> String {
     text.split_whitespace()
         .map(|word| {
             let bare = word.trim_matches(|ch: char| {
                 !ch.is_ascii_alphanumeric() && ch != '.' && ch != '-' && ch != ':'
             });
-            if bare.contains("password")
-                || bare.contains(".sbs")
-                || bare.contains("ixigua")
-                || bare.starts_with("np2")
+            if bare.to_ascii_lowercase().contains("password")
+                || bare.contains("://")
+                || bare.contains('?')
+                || bare.contains('@')
             {
                 "[已省略]"
             } else {

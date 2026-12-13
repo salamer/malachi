@@ -34,8 +34,10 @@ pub struct Config {
     pub proxies: Vec<ProxyConfig>,
     pub groups: Vec<GroupConfig>,
     pub rules: Vec<Rule>,
+    pub probe_url: String,
+    pub dns_failure: DnsFailure,
     pub rule_providers: HashMap<String, RuleProvider>,
-    pub rule_sets: HashMap<String, Vec<Rule>>,
+    pub rule_sets: crate::rule_index::RuleSets,
     pub geoip_cn: crate::geoip::GeoIpCn,
     pub host_aliases: HashMap<String, String>,
     pub host_for_proxy: bool,
@@ -48,6 +50,15 @@ pub struct RuleProvider {
     pub url: String,
     pub interval: Duration,
     pub policy: String,
+    pub no_resolve: bool,
+    pub domains_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsFailure {
+    Continue,
+    Reject,
+    Final,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,23 +158,12 @@ pub enum EnhancedMode {
     RedirHost,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct TlsOptions {
     pub enabled: bool,
     pub sni: String,
     pub skip_cert_verify: bool,
     pub alpn: Vec<String>,
-}
-
-impl Default for TlsOptions {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            sni: String::new(),
-            skip_cert_verify: false,
-            alpn: Vec::new(),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -384,6 +384,14 @@ pub fn parse_config(yaml: &str) -> Result<Config> {
         proxies: Vec::new(),
         groups: Vec::new(),
         rules: Vec::new(),
+        probe_url: optional_string(root, "proxy-test-url")?
+            .unwrap_or_else(|| "http://www.gstatic.com/generate_204".into()),
+        dns_failure: match optional_string(root, "dns-failure")?.as_deref() {
+            None | Some("continue") => DnsFailure::Continue,
+            Some("reject") => DnsFailure::Reject,
+            Some("final") => DnsFailure::Final,
+            _ => bail!("dns-failure 必须是 continue、reject 或 final"),
+        },
         rule_providers: HashMap::new(),
         rule_sets: HashMap::new(),
         geoip_cn: crate::geoip::GeoIpCn::default(),
@@ -393,6 +401,7 @@ pub fn parse_config(yaml: &str) -> Result<Config> {
         warnings,
     };
 
+    crate::httputil::parse_web_url(&config.probe_url, false)?;
     if let Some(mode) = optional_string(root, "mode")? {
         config.mode = Mode::parse(&mode)?;
     }
@@ -425,7 +434,7 @@ pub fn parse_config(yaml: &str) -> Result<Config> {
         config.proxies = parse_proxies(value)?;
     }
     if let Some(value) = root.get(Value::String("proxy-groups".into())) {
-        config.groups = parse_groups(value)?;
+        config.groups = parse_groups(value, &config.probe_url)?;
     }
     if let Some(value) = root.get(Value::String("rules".into())) {
         config.rules = parse_rules(value)?;
@@ -617,6 +626,8 @@ fn check_root_keys(root: &serde_yaml::Mapping, warnings: &mut Vec<String>) -> Re
         "proxies",
         "proxy-groups",
         "rules",
+        "proxy-test-url",
+        "dns-failure",
         "rule-providers",
         "host-aliases",
         "host-for-proxy",
@@ -868,13 +879,15 @@ pub fn parse_host_port(value: &str, default_port: u16) -> Result<(String, u16)> 
             .map_err(|_| Error::new(format!("端口无效：{port}")))?;
         return Ok((host.to_string(), port));
     }
-    if let Some((host, port)) = value.rsplit_once(':') {
-        if !host.is_empty() && !port.is_empty() && !host.contains(':') {
-            let port: u16 = port
-                .parse()
-                .map_err(|_| Error::new(format!("端口无效：{port}")))?;
-            return Ok((host.to_string(), port));
-        }
+    if let Some((host, port)) = value.rsplit_once(':')
+        && !host.is_empty()
+        && !port.is_empty()
+        && !host.contains(':')
+    {
+        let port: u16 = port
+            .parse()
+            .map_err(|_| Error::new(format!("端口无效：{port}")))?;
+        return Ok((host.to_string(), port));
     }
     if value.is_empty() {
         bail!("地址为空");
@@ -949,10 +962,11 @@ fn parse_proxy(value: &Value) -> Result<ProxyConfig> {
             if !flow.is_empty() {
                 bail!("节点 {name} 的 VLESS flow \"{flow}\" 不属于基础 VLESS");
             }
-            if let Some(encryption) = optional_string(map, "encryption")? {
-                if !encryption.is_empty() && encryption != "none" {
-                    bail!("节点 {name} 的 VLESS encryption \"{encryption}\" 不受支持");
-                }
+            if let Some(encryption) = optional_string(map, "encryption")?
+                && !encryption.is_empty()
+                && encryption != "none"
+            {
+                bail!("节点 {name} 的 VLESS encryption \"{encryption}\" 不受支持");
             }
             let network = optional_string(map, "network")?.unwrap_or_else(|| "tcp".into());
             if network != "tcp" && network != "raw" {
@@ -1063,10 +1077,10 @@ fn check_proxy_keys(map: &serde_yaml::Mapping, name: &str, kind: &str) -> Result
         ]);
     }
     check_keys(map, &format!("节点 {name}"), &allowed)?;
-    if let Some(network) = optional_string(map, "network")? {
-        if !matches!(network.as_str(), "tcp" | "raw") {
-            bail!("节点 {name} 的传输 {network} 不受支持");
-        }
+    if let Some(network) = optional_string(map, "network")?
+        && !matches!(network.as_str(), "tcp" | "raw")
+    {
+        bail!("节点 {name} 的传输 {network} 不受支持");
     }
     Ok(())
 }
@@ -1105,7 +1119,7 @@ fn parse_tls(map: &serde_yaml::Mapping, required: bool) -> Result<TlsOptions> {
     })
 }
 
-fn parse_groups(value: &Value) -> Result<Vec<GroupConfig>> {
+fn parse_groups(value: &Value, default_url: &str) -> Result<Vec<GroupConfig>> {
     let Some(list) = value.as_sequence() else {
         bail!("proxy-groups 必须是列表");
     };
@@ -1114,12 +1128,12 @@ fn parse_groups(value: &Value) -> Result<Vec<GroupConfig>> {
     }
     let mut groups = Vec::new();
     for item in list {
-        groups.push(parse_group(item)?);
+        groups.push(parse_group(item, default_url)?);
     }
     Ok(groups)
 }
 
-fn parse_group(value: &Value) -> Result<GroupConfig> {
+fn parse_group(value: &Value, default_url: &str) -> Result<GroupConfig> {
     let Some(map) = value.as_mapping() else {
         bail!("策略组必须是映射");
     };
@@ -1176,8 +1190,7 @@ fn parse_group(value: &Value) -> Result<GroupConfig> {
         "consistent-hashing" => LbStrategy::ConsistentHashing,
         other => bail!("策略组 {name} 的负载均衡策略 \"{other}\" 不受支持"),
     };
-    let url = optional_string(map, "url")?
-        .unwrap_or_else(|| "http://www.gstatic.com/generate_204".into());
+    let url = optional_string(map, "url")?.unwrap_or_else(|| default_url.to_owned());
     crate::httputil::parse_web_url(&url, false)?;
     let timeout = match map.get("timeout") {
         None => Duration::from_secs(5),
@@ -1225,7 +1238,7 @@ fn parse_status_list(map: &serde_yaml::Mapping) -> Result<Vec<u16>> {
         _ => bail!("expected-status 格式无效"),
     };
     let mut out = Vec::new();
-    for part in text.split(|ch| ch == '/' || ch == ',') {
+    for part in text.split(['/', ',']) {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -1250,32 +1263,48 @@ fn parse_rule_providers(value: &Value) -> Result<HashMap<String, RuleProvider>> 
     let Some(map) = value.as_mapping() else {
         bail!("rule-providers 必须是映射");
     };
+    if map.len() > 512 {
+        bail!("规则集超过 512 个");
+    }
     let mut providers = HashMap::new();
     for (key, item) in map {
         let Some(name) = key.as_str() else {
             bail!("规则集名称必须是字符串");
         };
+        check_name(name)?;
         let Some(item) = item.as_mapping() else {
             bail!("规则集 {name} 必须是映射");
         };
-        let url = required_string(item, "url")?;
-        if !url.to_ascii_lowercase().starts_with("https://") {
-            bail!("规则集 {name} 只接受 HTTPS 地址");
+        check_keys(
+            item,
+            "规则集",
+            &[
+                "type",
+                "url",
+                "interval",
+                "policy",
+                "no-resolve",
+                "domains-only",
+            ],
+        )?;
+        if optional_string(item, "type")?.is_some_and(|value| value != "http") {
+            bail!("规则集 {name} 需要 http 类型和 HTTPS 地址");
         }
+        let url = required_string(item, "url")?;
+        crate::httputil::parse_web_url(&url, true)
+            .map_err(|_| Error::new("规则集需要有效的 HTTPS 地址"))?;
         let policy = required_string(item, "policy")?;
+        check_name(&policy)?;
         let seconds = optional_u64(item, "interval")?.unwrap_or(86_400);
-        if !providers
-            .insert(
-                name.to_string(),
-                RuleProvider {
-                    url,
-                    interval: Duration::from_secs(seconds.max(60)),
-                    policy,
-                },
-            )
-            .is_none()
-        {
-            bail!("规则集名称重复：{name}");
+        let provider = RuleProvider {
+            url,
+            policy,
+            interval: Duration::from_secs(seconds.max(60)),
+            no_resolve: optional_bool(item, "no-resolve")?.unwrap_or(false),
+            domains_only: optional_bool(item, "domains-only")?.unwrap_or(false),
+        };
+        if providers.insert(name.to_owned(), provider).is_some() {
+            bail!("规则集名称重复");
         }
     }
     Ok(providers)

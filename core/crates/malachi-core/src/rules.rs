@@ -200,8 +200,8 @@ impl Rule {
                 }
                 RuleKind::RuleSet(payload)
             }
-            "GEOSITE" | "GEOIP," | "SUB-RULE" | "SCRIPT" | "AND" | "OR"
-            | "NOT" | "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-NAME-REGEX" | "UID" | "DSCP"
+            "GEOSITE" | "GEOIP," | "SUB-RULE" | "SCRIPT" | "AND" | "OR" | "NOT"
+            | "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-NAME-REGEX" | "UID" | "DSCP"
             | "IP-ASN" | "SRC-GEOIP" | "IN-TYPE" | "IN-NAME" | "IN-USER" => {
                 bail!("不支持的规则类型 {kind_text}（{input}）。它不会被跳过或降级为直连")
             }
@@ -241,7 +241,7 @@ impl Rule {
             RuleKind::IpCidr { net, no_resolve } => {
                 if let Host::Ip(ip) = &meta.target.host {
                     net.contains(ip)
-                } else if *no_resolve || resolved.is_empty() && meta.target.host_is_ip() {
+                } else if *no_resolve && resolved.is_empty() {
                     false
                 } else if resolved.is_empty() {
                     return MatchResult::NeedResolve;
@@ -273,28 +273,25 @@ impl Rule {
         meta: &Meta,
         host: &str,
         resolved: &[IpAddr],
-        sets: &std::collections::HashMap<String, Vec<Rule>>,
+        sets: &crate::rule_index::RuleSets,
+        geo: &crate::geoip::GeoIpCn,
+    ) -> MatchResult {
+        if let RuleKind::RuleSet(name) = &self.kind {
+            return sets.get(name).map_or(MatchResult::Miss, |set| {
+                set.decide(meta, host, resolved, geo)
+            });
+        }
+        self.decide_single(meta, host, resolved, geo)
+    }
+
+    pub(crate) fn decide_single(
+        &self,
+        meta: &Meta,
+        host: &str,
+        resolved: &[IpAddr],
         geo: &crate::geoip::GeoIpCn,
     ) -> MatchResult {
         match &self.kind {
-            RuleKind::RuleSet(name) => {
-                let Some(list) = sets.get(name) else {
-                    return MatchResult::Miss;
-                };
-                let mut need = false;
-                for rule in list {
-                    match rule.decide(meta, host, resolved, sets, geo) {
-                        MatchResult::Hit => return MatchResult::Hit,
-                        MatchResult::NeedResolve => need = true,
-                        MatchResult::Miss => {}
-                    }
-                }
-                if need {
-                    MatchResult::NeedResolve
-                } else {
-                    MatchResult::Miss
-                }
-            }
             RuleKind::GeoIp {
                 country,
                 no_resolve,
@@ -302,11 +299,13 @@ impl Rule {
                 if !country.eq_ignore_ascii_case("CN") || geo.is_empty() {
                     return MatchResult::Miss;
                 }
-                let ips: Vec<IpAddr> = match &meta.target.host {
-                    Host::Ip(ip) => vec![*ip],
-                    Host::Domain(_) if *no_resolve => return MatchResult::Miss,
+                let ips = match &meta.target.host {
+                    Host::Ip(ip) => std::slice::from_ref(ip),
+                    Host::Domain(_) if *no_resolve && resolved.is_empty() => {
+                        return MatchResult::Miss;
+                    }
                     Host::Domain(_) if resolved.is_empty() => return MatchResult::NeedResolve,
-                    Host::Domain(_) => resolved.to_vec(),
+                    Host::Domain(_) => resolved,
                 };
                 if ips.iter().any(|ip| geo.contains(*ip)) {
                     MatchResult::Hit
@@ -351,7 +350,7 @@ pub struct PortSet {
 impl PortSet {
     pub fn parse(value: &str) -> Result<Self> {
         let mut ranges = Vec::new();
-        for part in value.split(|ch| ch == '/' || ch == ',') {
+        for part in value.split(['/', ',']) {
             let part = part.trim();
             if part.is_empty() {
                 continue;
@@ -398,8 +397,10 @@ fn split_rule(input: &str) -> Result<Vec<String>> {
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
-            if let Some(next) = chars.next() {
-                current.push(next);
+            if matches!(chars.peek(), Some(',' | '\\')) {
+                current.push(chars.next().unwrap());
+            } else {
+                current.push(ch);
             }
             continue;
         }

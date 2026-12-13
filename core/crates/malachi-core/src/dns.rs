@@ -155,10 +155,14 @@ struct Cached {
     ips: Vec<IpAddr>,
 }
 
+type LookupKey = (String, RecordType);
+type Lookup = tokio::sync::OnceCell<Result<Vec<IpAddr>>>;
+
 pub struct DnsEngine {
     plan: DnsPlan,
     fake: Arc<FakeRegistry>,
-    cache: Mutex<LruCache<(String, RecordType), Cached>>,
+    cache: Mutex<LruCache<LookupKey, Cached>>,
+    pending: Mutex<HashMap<LookupKey, std::sync::Weak<Lookup>>>,
     slots: tokio::sync::Semaphore,
 }
 
@@ -169,6 +173,7 @@ impl DnsEngine {
             fake,
             cache: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
             slots: tokio::sync::Semaphore::new(64),
+            pending: Mutex::default(),
         }
     }
 
@@ -229,6 +234,36 @@ impl DnsEngine {
         {
             return Ok(cached.ips.clone());
         }
+        // Join requests for the same (name, address family) within one generation.
+        // OnceCell permits another waiter to take over if the leader is cancelled.
+        // Weak entries cannot retain answers beyond the TTL cache.
+        let cell = {
+            let mut pending = self.pending.lock();
+            if let Some(cell) = pending.get(&key).and_then(std::sync::Weak::upgrade) {
+                cell
+            } else {
+                if pending.len() >= 64 {
+                    pending.retain(|_, entry| entry.strong_count() > 0);
+                }
+                if pending.len() >= 64 {
+                    bail!("DNS 并发上限");
+                }
+                let cell = Arc::new(Lookup::new());
+                pending.insert(key.clone(), Arc::downgrade(&cell));
+                cell
+            }
+        };
+        cell.get_or_init(|| self.query_type(key)).await.clone()
+    }
+
+    async fn query_type(&self, key: LookupKey) -> Result<Vec<IpAddr>> {
+        if let Some(cached) = self.cache.lock().get(&key)
+            && Instant::now() < cached.expires
+        {
+            return Ok(cached.ips.clone());
+        }
+        let host = &key.0;
+        let kind = key.1;
         let mut query = Message::query();
         query.metadata.recursion_desired = true;
         let name = Name::from_ascii(format!("{host}.")).map_err(|_| Error::new("DNS 名称无效"))?;
@@ -718,4 +753,48 @@ mod tests {
                 .is_err()
         );
     }
+}
+
+#[tokio::test]
+async fn concurrent_lookups_share_one_upstream_request() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream = socket.local_addr().unwrap();
+    let config = DnsConfig {
+        nameserver: vec![upstream.to_string()],
+        ..DnsConfig::default()
+    };
+    let dns = DnsEngine::new(
+        DnsPlan::from_config(&config, &HashMap::new()).unwrap(),
+        Arc::default(),
+    );
+    let hits = Arc::new(AtomicUsize::new(0));
+    let sent = hits.clone();
+    let server = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+            sent.fetch_add(1, Ordering::Relaxed);
+            let q = Message::from_vec(&buf[..n]).unwrap();
+            let mut reply = response(&q);
+            write_ips(
+                &mut reply,
+                &q.queries[0],
+                ["192.0.2.42".parse::<IpAddr>().unwrap()],
+                60,
+            );
+            socket
+                .send_to(&reply.to_vec().unwrap(), peer)
+                .await
+                .unwrap();
+        }
+    });
+    let results =
+        futures_util::future::join_all((0..100).map(|_| dns.lookup("unit.example", false))).await;
+    for r in results {
+        assert_eq!(r.unwrap()[0].to_string(), "192.0.2.42");
+    }
+    dns.lookup("UNIT.example.", false).await.unwrap();
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    server.abort();
 }

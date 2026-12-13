@@ -60,7 +60,7 @@
 | --- | --- |
 | 菜单栏 | 显示运行、停止或应用中的状态。启动与停止调用 Start/Stop。模式项映射三种 Mode。运行状态与系统代理开关由 State 驱动。 |
 | 配置导入 | 使用 Inspect。文件内容以 UTF-8 读入，优先用 AUTO。展示诊断等级、路径与行号。成功检查后 Apply。Clash YAML 使用输入文本，转换的 Surge 使用 InspectResult.yaml。 |
-| 订阅 | 由 FetchSubscription 下载 HTTPS，返回内容和格式后走 Inspect。刷新前检查和预览，Apply 成功后再更新已保存版本。订阅 URL 与配置可含凭据，错误上报、调试输出和日志窗口只记录状态及分类。 |
+| 订阅 | 由 FetchSubscription 下载 HTTPS，返回内容和格式后走 Inspect。手动刷新先预览。自动更新需明确开启，并核对代号、来源、托管参数和诊断，Apply 成功后才写文件。订阅 URL 与配置可含凭据，错误上报、调试输出和日志窗口只记录状态及分类。 |
 | Surge 转换 | 严格检查失败时展示原因。提供明确的「只导入节点和策略组」入口，二次 Inspect 使用 `surge_nodes_only=true`。应用前展示省略项及默认 `MATCH,REJECT`。保留让用户编辑规则或手动切换模式的入口。 |
 | 端口与局域网 | 使用 ListenOverride 的 optional 字段表达覆盖。缺席沿用 YAML，端口 0 禁用，`allow_lan=false` 是显式覆盖。UI 展示 configured 与 active 的值。绑定失败保留此前配置与监听，显示失败地址。 |
 | 策略与测速 | 读取 GROUPS 和 MEMBERS。选择命令只对手动组生效。Apply 和 Select 后刷新受影响组。TestDelay 支持节点名、组名、空目标（全部声明节点），可分页执行。 |
@@ -68,9 +68,11 @@
 | 日志 | 支持级别调整、首屏和历史分页。保留错误代码与用户可读消息。 |
 | 系统代理 | 根据 `system_proxy_supported` 决定可用性。请求开启前代理须运行。Close 或 Stop 报告待恢复时展示恢复入口，调用 `SetSystemProxy(false)` 重试。 |
 
-`Apply` 负责提交配置，`Start` 负责开启监听。运行中 Apply 会热重载。成功提示以对应 `Reply` 为准。Swift 持久化配置文本、订阅和界面偏好，可在重启后按用户设置重新 Apply 并 Start。内核在系统代理接管时写恢复记录。
+`Apply` 负责提交配置，`Start` 负责开启监听。运行中 Apply 会热重载。成功提示以对应 `Reply` 为准。Swift 持久化配置文本、订阅和界面偏好，可在重启后按用户设置重新 Apply 并 Start。内核按配置名保存手动组的选择，在系统代理接管时写恢复记录。
 
 ## 5. 验收
+
+运行 `./scripts/test-controls.sh` 可以验证真实的 Swift 控制层与 C ABI。Linux 只替代界面观察与绑定类型。macOS 窗口、菜单、网络服务和签名仍需在 Mac 上验收。详见 [验收记录](docs/verification.md)。
 
 1. 本机 arm64 build 能生成静态库和 Swift 消息，窗口启动后握手成功。连续启动、停止、重开时 FD 与待应答表可回收。
 2. 导入直连例子。可从 HTTP CONNECT、绝对 URL 和 SOCKS 分别转发。菜单栏端口、模式和每秒流量与实际活动一致。

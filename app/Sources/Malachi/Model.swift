@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(SwiftUI)
 import SwiftUI
+#endif
 
 enum AppPage: String, CaseIterable, Identifiable {
     case overview, policies, connections, rules, logs, profiles, settings
@@ -173,6 +175,7 @@ struct InspectionSheet: Identifiable, Equatable {
     var proxyCount: Int
     var groupCount: Int
     var ruleCount: Int
+    var refresh: RefreshContext?
 }
 
 struct TrafficInfo: Equatable {
@@ -218,7 +221,12 @@ final class AppModel: ObservableObject {
     @Published var logs: [LogRow] = []
     @Published var profileFiles: [String] = []
     @Published var subscriptionURL = ""
-    @Published var userAgent = "Malachi/0.2.0"
+    @Published var userAgent = "Malachi/0.3.0"
+    @Published private(set) var managed: ManagedProfile?
+    @Published private(set) var lastUpdate: Date?
+    @Published var focusedGroup = ""
+    @Published private(set) var testTarget = ""
+    @Published private(set) var inspectedCount = 0
     @Published var startWhenReady = false
     @Published var showImporter = false
     @Published var inspection: InspectionSheet?
@@ -234,7 +242,22 @@ final class AppModel: ObservableObject {
 
     let bridge = MalachiBridge()
     var present: ((AppPage) -> Void)?
-    private let supportURL: URL
+    private let store: ProfileStore
+    private let defaults: UserDefaults
+    private var activeListen: ListenPatch?
+    private var nextRefreshAttempt = Date.distantPast
+    private var groupLoadPending = false
+    private var groupLoadAgain = false
+    private var groupBuffer: [GroupRow] = []
+    private var proxyIndex: [String: Int] = [:]
+    private var livePending = false
+    private var nextLiveID: UInt64?
+    private var groupIndex: [String: GroupRow] = [:]
+    private var reloadingProxies = false
+    private var proxiesAgain = false
+    private var queuedConnections: [UInt64: ConnectionRow] = [:]
+    private var queuedLogs: [UInt64: LogRow] = [:]
+    private var flushPending = false
     private var generation: UInt64 = 0
     private var revision: UInt64 = 0
     private var seenState = false
@@ -252,33 +275,43 @@ final class AppModel: ObservableObject {
         Binding(get: { self.page }, set: { self.selectPage($0) })
     }
 
-    init() {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    init(directory: URL? = nil, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let base = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Malachi", isDirectory: true)
-        supportURL = base
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: base.appendingPathComponent("profiles"), withIntermediateDirectories: true)
-        subscriptionURL = UserDefaults.standard.string(forKey: "subscriptionURL") ?? ""
-        if let agent = UserDefaults.standard.string(forKey: "userAgent"), !agent.isEmpty {
+        store = ProfileStore(base: base)
+        do { try store.prepare() } catch { banner = "配置文件夹不可写，应用后将无法保存。" }
+        // Migrate the old preference into the current session only.
+        subscriptionURL = defaults.string(forKey: "subscriptionURL") ?? ""
+        defaults.removeObject(forKey: "subscriptionURL")
+        if let agent = defaults.string(forKey: "userAgent"), !agent.isEmpty, agent != "Malachi/0.2.0" {
             userAgent = agent
         }
-        startWhenReady = UserDefaults.standard.bool(forKey: "startWhenReady")
+        startWhenReady = defaults.bool(forKey: "startWhenReady")
         reloadProfiles()
-        bridge.onInbound = { [weak self] inbound in
-            Task { @MainActor in self?.accept(inbound) }
-        }
-        bridge.onReady = { [weak self] in
-            Task { @MainActor in self?.handshake() }
-        }
+        bridge.onInbound = { [weak self] inbound in self?.accept(inbound) }
+        bridge.onReady = { [weak self] in self?.handshake() }
         bridge.onFault = { [weak self] message in
-            Task { @MainActor in
-                self?.busy = false
-                self?.banner = message
+            self?.busy = false
+            self?.testing = false
+            self?.livePending = false
+            self?.groupLoadPending = false
+            self?.membersInFlight = false
+            self?.resyncWanted = false
+            self?.banner = message
+        }
+        Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard let self else { break }
+                self.refreshIfDue()
             }
         }
-        AppDelegate.bridge = bridge
-        AppDelegate.status.attach(self)
         bridge.open(dataDirectory: base.path)
+    }
+
+    func saveStartupPreference() {
+        defaults.set(startWhenReady, forKey: "startWhenReady")
     }
 
     func shutdown() {
@@ -293,6 +326,7 @@ final class AppModel: ObservableObject {
     }
 
     func toggleRunning() {
+        guard !busy else { return }
         busy = true
         bridge.submit(running ? .stop : .start, ifGeneration: nil, kind: running ? .stop : .start)
     }
@@ -306,7 +340,9 @@ final class AppModel: ObservableObject {
     }
 
     func test(_ name: String) {
-        guard !testing else { return }
+        guard !testing, hasConfig, !busy else { return }
+        testTarget = name
+        inspectedCount = 0
         testing = true
         sendProbe(target: name, offset: 0)
     }
@@ -347,27 +383,66 @@ final class AppModel: ObservableObject {
     }
 
     func applyInspection() {
-        guard let sheet = inspection else { return }
-        let text = sheet.converted ?? sheet.source
+        guard let sheet = inspection, sheet.applicable, !busy else { return }
         inspection = nil
-        commit(text, name: profileFileName(sheet.name, converted: sheet.converted != nil), startAfter: false)
+        if let ctx = sheet.refresh, !isCurrent(ctx) { banner = "配置已切换，已丢弃旧的订阅响应。"; return }
+        let file = sheet.refresh?.file ?? profileFileName(sheet.name, converted: sheet.converted != nil)
+        let text = managedYAML(sheet.converted, source: sheet.source, nodesOnly: sheet.nodesOnly)
+        commit(text, name: file, startAfter: false, save: true)
+    }
+
+    private func managedYAML(_ converted: String?, source: String, nodesOnly: Bool) -> String {
+        guard let converted else { return source }
+        guard !nodesOnly, let header = ManagedProfile(source) else { return converted }
+        return header.wrapping(converted)
     }
 
     func activateProfile(_ name: String) {
-        guard let text = loadProfile(name) else { return }
-        commit(text, name: name, startAfter: false)
+        guard !busy, let text = loadProfile(name) else { return }
+        commit(text, name: name, startAfter: false, save: false)
     }
 
     func fetchSubscription() {
+        guard !busy else { return }
         let url = subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard url.lowercased().hasPrefix("https://") else {
             banner = "订阅只接受 HTTPS 地址"
             return
         }
-        UserDefaults.standard.set(url, forKey: "subscriptionURL")
-        UserDefaults.standard.set(userAgent, forKey: "userAgent")
+        defaults.set(userAgent, forKey: "userAgent")
         busy = true
-        bridge.submit(.fetch(url: url, userAgent: userAgent), ifGeneration: nil, kind: .fetch)
+        bridge.submit(.fetch(url: url, userAgent: userAgent), ifGeneration: nil, kind: .fetch(file: profileName(from: url), refresh: nil))
+    }
+
+    func setAutomaticRefresh(_ enabled: Bool) {
+        guard let managed, !managed.strict else { return }
+        let now = Date()
+        do {
+            try store.setSchedule(profileName, source: enabled ? managed : nil, date: now)
+            lastUpdate = enabled ? now : nil
+            nextRefreshAttempt = .distantPast
+        } catch { banner = "无法保存自动更新设置。" }
+    }
+
+    private func refreshIfDue() {
+        guard let managed, let lastUpdate, !managed.strict,
+              Date().timeIntervalSince(lastUpdate) >= Double(managed.interval),
+              Date() >= nextRefreshAttempt, !showImporter else { return }
+        refreshManaged(automatic: true)
+    }
+
+    func refreshManaged(automatic: Bool = false) {
+        guard !busy, inspection == nil, let managed, !automatic || lastUpdate != nil else { return }
+        let context = RefreshContext(file: profileName, generation: generation, source: managed, automatic: automatic)
+        nextRefreshAttempt = Date().addingTimeInterval(300)
+        busy = true
+        bridge.submit(.fetch(url: managed.url, userAgent: userAgent), ifGeneration: generation,
+                      kind: .fetch(file: profileName, refresh: context))
+    }
+
+    private func isCurrent(_ context: RefreshContext) -> Bool {
+        context.file == profileName && context.generation == generation && context.source == managed
+            && (!context.automatic || lastUpdate != nil)
     }
 
     func applyListen() {
@@ -386,7 +461,7 @@ final class AppModel: ObservableObject {
         bridge.submit(
             .apply(yaml: activeYAML, name: profileName, listen: listen),
             ifGeneration: seenGeneration,
-            kind: .apply(name: profileName, text: activeYAML, startAfter: false)
+            kind: .apply(name: profileName, text: activeYAML, startAfter: false, listen: listen, save: false)
         )
     }
 
@@ -395,21 +470,22 @@ final class AppModel: ObservableObject {
             banner = "请先导入配置"
             return
         }
-        lanChoice = enabled ? .on : .off
+        var listen = activeListen ?? ListenPatch()
+        listen.allowLan = enabled
         busy = true
         bridge.submit(
             .apply(
                 yaml: activeYAML,
                 name: profileName,
-                listen: ListenPatch(http: nil, socks: nil, mixed: nil, allowLan: enabled)
+                listen: listen
             ),
             ifGeneration: seenGeneration,
-            kind: .apply(name: profileName, text: activeYAML, startAfter: false)
+            kind: .apply(name: profileName, text: activeYAML, startAfter: false, listen: listen, save: false)
         )
     }
 
     func configDirectory() -> URL {
-        profilesURL()
+        store.directory
     }
 
     func loadMoreConnections() {
@@ -430,22 +506,24 @@ final class AppModel: ObservableObject {
         bridge.submit(.hello, ifGeneration: nil, kind: .hello)
     }
 
-    private func beginInspect(_ text: String, name: String, nodesOnly: Bool) {
+    private func beginInspect(_ text: String, name: String, nodesOnly: Bool, refresh: RefreshContext? = nil) {
+        guard !busy else { return }
         busy = true
         bridge.submit(
             .inspect(text: text, format: .auto, nodesOnly: nodesOnly),
             ifGeneration: nil,
-            kind: .inspect(name: name, source: text, nodesOnly: nodesOnly)
+            kind: .inspect(name: name, source: text, nodesOnly: nodesOnly, refresh: refresh)
         )
     }
 
-    private func commit(_ text: String, name: String, startAfter: Bool) {
-        activeYAML = text
+    private func commit(_ text: String, name: String, startAfter: Bool, save: Bool) {
+        guard !busy else { return }
+        let listen = name == profileName ? activeListen : nil
         busy = true
         bridge.submit(
-            .apply(yaml: text, name: name, listen: nil),
-            ifGeneration: hasConfig ? generation : 0,
-            kind: .apply(name: name, text: text, startAfter: startAfter)
+            .apply(yaml: text, name: name, listen: listen),
+            ifGeneration: seenGeneration,
+            kind: .apply(name: name, text: text, startAfter: startAfter, listen: listen, save: save)
         )
     }
 
@@ -460,10 +538,7 @@ final class AppModel: ObservableObject {
     private var seenGeneration: UInt64 { hasConfig ? generation : 0 }
 
     private func accept(_ inbound: Inbound) {
-        guard let batch = try? Malachi_V2_PollBatch(serializedBytes: inbound.batch) else {
-            banner = "无法解码内核消息"
-            return
-        }
+        let batch = inbound.batch
         if batch.droppedEvents > 0 { markStale() }
         for event in batch.events {
             if event.sequence != nextSequence { markStale() }
@@ -490,7 +565,7 @@ final class AppModel: ObservableObject {
             mergeDelay(name: sample.name, sample: sample.sampleID, ms: sample.hasDelayMs ? sample.delayMs : nil, error: sample.error)
         case .groupsChanged:
             guard event.generation == generation else { return }
-            requestPage(.groups, offset: 0, before: nil, group: "", activeOnly: false, replace: true)
+            refreshGroups()
         case nil:
             break
         }
@@ -508,16 +583,24 @@ final class AppModel: ObservableObject {
             let limit = hello.maxPageSize == 0 ? 32 : hello.maxPageSize
             pageLimit = min(64, limit)
             publishEvents()
-            if UserDefaults.standard.string(forKey: "activeProfile") == nil {
+            if defaults.string(forKey: "activeProfile") == nil {
                 bridge.submit(.getState, ifGeneration: nil, kind: .state(resync: false))
             } else {
                 restoreProfile()
             }
         case .state(let state):
             apply(state)
-            busy = false
-            if case .apply(_, let text, let startAfter) = kind {
-                rememberApplied(text, name: state.profileName.isEmpty ? profileName : state.profileName)
+            switch kind {
+            case .start, .stop, .systemProxy, .apply: busy = false
+            default: break
+            }
+            if case .apply(let name, let text, let startAfter, let listen, let save) = kind, state.generation == generation {
+                activeListen = listen
+                lanChoice = listen?.allowLan.map { $0 ? .on : .off } ?? .inherit
+                httpDraft = listen?.http.map(String.init) ?? ""
+                socksDraft = listen?.socks.map(String.init) ?? ""
+                mixedDraft = listen?.mixed.map(String.init) ?? ""
+                rememberApplied(text, name: name, save: save)
                 if startAfter {
                     busy = true
                     bridge.submit(.start, ifGeneration: nil, kind: .start)
@@ -526,18 +609,31 @@ final class AppModel: ObservableObject {
             if case .state(let resync) = kind, resync {
                 resyncWanted = false
                 listsStale = false
-                requestPage(.proxies, offset: 0, before: nil, group: "", activeOnly: false, replace: true)
-                requestPage(.groups, offset: 0, before: nil, group: "", activeOnly: false, replace: true)
-                if page == .connections { loadConnections(reset: true) }
+                refreshProxies()
+                refreshGroups()
+                if page == .connections || page == .overview { queuedConnections.removeAll(); loadConnections(reset: true) }
                 if page == .logs { loadLogs(reset: true) }
             }
             if case .select = kind {
-                requestPage(.groups, offset: 0, before: nil, group: "", activeOnly: false, replace: true)
+                refreshGroups()
             }
         case .inspection(let result):
             busy = false
-            guard case .inspect(let name, let source, let nodesOnly) = kind else { return }
-            present(result, name: name, source: source, nodesOnly: nodesOnly)
+            guard case .inspect(let name, let source, let nodesOnly, let refresh) = kind else { return }
+            if let ctx = refresh {
+                guard isCurrent(ctx) else { return }
+                if ctx.automatic {
+                    guard result.applicable, result.format == .surge, result.hasYaml,
+                          ManagedProfile(source) == ctx.source,
+                          result.diagnostics.allSatisfy({ $0.severity == .warning &&
+                              ($0.code != "CONFIG_WARNING" || warnings.contains($0.message)) })
+                    else { banner = "托管配置发生变化或校验失败，保留当前配置。请手动更新并检查。"; return }
+                    let yaml = managedYAML(result.yaml, source: source, nodesOnly: false)
+                    commit(yaml, name: name, startAfter: false, save: true)
+                    return
+                }
+            }
+            present(result, name: name, source: source, nodesOnly: nodesOnly, refresh: refresh)
         case .page(let page):
             take(page, kind: kind, generation: reply.generation)
         case .probe(let result):
@@ -545,6 +641,7 @@ final class AppModel: ObservableObject {
                 testing = false
                 return
             }
+            inspectedCount += result.samples.count
             for sample in result.samples {
                 mergeDelay(name: sample.name, sample: sample.sampleID, ms: sample.hasDelayMs ? sample.delayMs : nil, error: sample.error)
             }
@@ -559,23 +656,32 @@ final class AppModel: ObservableObject {
             }
         case .fetched(let fetched):
             busy = false
-            beginInspect(fetched.text, name: profileName(from: subscriptionURL), nodesOnly: false)
+            guard case .fetch(let file, let refresh) = kind else { return }
+            if let ctx = refresh, !isCurrent(ctx) { return }
+            beginInspect(fetched.text, name: file, nodesOnly: false, refresh: refresh)
         case .ack:
             break
         case .failure(let failure):
-            busy = false
-            testing = false
+            switch kind {
+            case .probe: testing = false
+            case .live: livePending = false
+            case .page(let section, _, _):
+                if section == .groups { groupLoadPending = false }
+                if section == .members { membersInFlight = false }
+                if section == .proxies { reloadingProxies = false }
+            case .state: resyncWanted = false
+            case .start, .stop, .systemProxy, .apply, .fetch, .inspect: busy = false
+            default: break
+            }
             if failure.hasState { apply(failure.state) }
             banner = redact("\(failureTitle(failure.code))：\(failure.message)")
-            if failure.code == .conflict {
-                bridge.submit(.getState, ifGeneration: nil, kind: .state(resync: true))
-            }
+            if failure.code == .conflict { markStale() }
         case nil:
             busy = false
         }
     }
 
-    private func present(_ result: Malachi_V2_InspectResult, name: String, source: String, nodesOnly: Bool) {
+    private func present(_ result: Malachi_V2_InspectResult, name: String, source: String, nodesOnly: Bool, refresh: RefreshContext?) {
         let lines = result.diagnostics.map { item in
             DiagnosticLine(
                 warning: item.severity == .warning,
@@ -595,14 +701,9 @@ final class AppModel: ObservableObject {
             converted: result.hasYaml ? result.yaml : nil,
             proxyCount: Int(result.proxyCount),
             groupCount: Int(result.groupCount),
-            ruleCount: Int(result.ruleCount)
+            ruleCount: Int(result.ruleCount),
+            refresh: refresh
         )
-        let cleanClash = result.applicable && lines.isEmpty && result.format != .surge && !nodesOnly
-        if cleanClash {
-            commit(source, name: profileFileName(name, converted: false), startAfter: false)
-            banner = ""
-            return
-        }
         inspection = sheet
     }
 
@@ -612,6 +713,11 @@ final class AppModel: ObservableObject {
             let previous = generation
             seenState = true
             revision = state.revision
+            if running && !state.running {
+                nextLiveID = nil
+                queuedConnections = queuedConnections.filter { !$0.value.active }
+                scheduleFlush()
+            }
             running = state.running
             mode = OutboundMode(state.mode)
             profileName = state.profileName
@@ -643,23 +749,39 @@ final class AppModel: ObservableObject {
         let replace = if case .page(_, let flag, _) = kind { flag } else { true }
         switch section {
         case .proxies:
-            if replace { proxies = [] }
-            for item in page.proxies { appendProxy(item) }
+            if replace {
+                proxies = []
+                proxyIndex.removeAll(keepingCapacity: true)
+            }
+            var added: [ProxyRow] = []
+            for item in page.proxies where proxyIndex[item.name] == nil {
+                proxyIndex[item.name] = proxies.count + added.count
+                added.append(makeProxy(item))
+            }
+            proxies.append(contentsOf: added)
             if page.hasNextOffset {
                 requestPage(.proxies, offset: page.nextOffset, before: nil, group: "", activeOnly: false, replace: false)
+            } else {
+                reloadingProxies = false
+                if proxiesAgain { proxiesAgain = false; refreshProxies() }
             }
         case .groups:
-            if replace { groups = [] }
-            groups.append(contentsOf: page.groups.map {
+            if replace { groupBuffer.removeAll(keepingCapacity: true) }
+            groupBuffer.append(contentsOf: page.groups.map {
                 GroupRow(name: $0.name, kind: $0.kind, now: $0.now, memberCount: Int($0.memberCount))
             })
             if page.hasNextOffset {
                 requestPage(.groups, offset: page.nextOffset, before: nil, group: "", activeOnly: false, replace: false)
             } else {
-                memberQueue = groups.map(\.name)
-                members = [:]
-                membersInFlight = false
-                pumpMembers()
+                groupLoadPending = false
+                groupIndex = Dictionary(groupBuffer.map { ($0.name, $0) }, uniquingKeysWith: { _, new in new })
+                if groups != groupBuffer { groups = groupBuffer }
+                if !membersInFlight {
+                    // Selecting a member never changes the member list of this generation.
+                    memberQueue = groups.filter { members[$0.name]?.count != $0.memberCount }.map(\.name)
+                    pumpMembers()
+                }
+                if groupLoadAgain { groupLoadAgain = false; refreshGroups() }
             }
         case .members:
             let name = page.group
@@ -688,12 +810,22 @@ final class AppModel: ObservableObject {
                 requestPage(.warnings, offset: page.nextOffset, before: nil, group: "", activeOnly: false, replace: false)
             }
         case .connections:
-            if replace { connections = [] }
+            if case .live = kind {
+                livePending = false
+                nextLiveID = page.hasNextBeforeID ? page.nextBeforeID : nil
+                for row in page.connections { merge(row) }
+                return
+            }
+            if replace {
+                // Retain active rows observed between the request and the response.
+                queuedConnections = queuedConnections.filter { $0.value.active }
+                scheduleFlush()
+            }
             for row in page.connections { merge(row) }
             connectionsHaveMore = page.hasNextBeforeID
             connectionCursor = page.hasNextBeforeID ? page.nextBeforeID : nil
         case .logs:
-            if replace { logs = [] }
+            if replace { queuedLogs.removeAll(keepingCapacity: true); scheduleFlush() }
             for row in page.logs { merge(row) }
             logsHaveMore = page.hasNextBeforeID
             logCursor = page.hasNextBeforeID ? page.nextBeforeID : nil
@@ -702,7 +834,28 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func appendProxy(_ item: Malachi_V2_ProxyView) {
+    func proxy(named name: String) -> ProxyRow? {
+        guard let index = proxyIndex[name], proxies.indices.contains(index) else { return nil }
+        return proxies[index]
+    }
+
+    func group(named name: String) -> GroupRow? { groupIndex[name] }
+
+    func policyPath(_ name: String) -> [String] {
+        var path = [name]
+        while let current = path.last, let group = groupIndex[current], !group.now.isEmpty,
+              group.kind != "load-balance", !path.contains(group.now), path.count <= 16 {
+            path.append(group.now)
+        }
+        return path
+    }
+
+    func showPolicy(_ name: String) {
+        focusedGroup = name
+        selectPage(.policies)
+    }
+
+    private func makeProxy(_ item: Malachi_V2_ProxyView) -> ProxyRow {
         var row = ProxyRow(
             name: item.name,
             kind: item.kind,
@@ -718,17 +871,18 @@ final class AppModel: ObservableObject {
             row.delayMs = pending.1
             row.error = pending.2
         }
-        proxies.append(row)
+        return row
     }
 
     private func mergeDelay(name: String, sample: UInt64, ms: UInt32?, error: String) {
-        if let index = proxies.firstIndex(where: { $0.name == name }) {
-            guard sample >= proxies[index].delaySample else { return }
-            proxies[index].delaySample = sample
-            proxies[index].delayMs = ms
-            proxies[index].error = error
-        } else if sample >= (pendingDelays[name]?.0 ?? 0) {
-            pendingDelays[name] = (sample, ms, error)
+        guard sample > (pendingDelays[name]?.0 ?? 0) else { return }
+        pendingDelays[name] = (sample, ms, error)
+        if let index = proxyIndex[name], proxies.indices.contains(index), sample > proxies[index].delaySample {
+            var updated = proxies[index]
+            updated.delaySample = sample
+            updated.delayMs = ms
+            updated.error = error
+            proxies[index] = updated
         }
     }
 
@@ -751,38 +905,72 @@ final class AppModel: ObservableObject {
             endUnixMs: row.hasEndUnixMs ? row.endUnixMs : nil,
             active: row.active
         )
-        if let index = connections.firstIndex(where: { $0.id == incoming.id }) {
-            var current = connections[index]
-            guard incoming.revision >= current.revision else {
-                current.upload = max(current.upload, incoming.upload)
-                current.download = max(current.download, incoming.download)
-                connections[index] = current
-                return
-            }
-            var merged = incoming
-            merged.upload = max(current.upload, incoming.upload)
-            merged.download = max(current.download, incoming.download)
-            connections[index] = merged
-        } else {
-            connections.insert(incoming, at: 0)
+        var next = incoming
+        if let current = queuedConnections[row.id] {
+            if current.revision > incoming.revision { next = current }
+            next.upload = max(incoming.upload, current.upload)
+            next.download = max(incoming.download, current.download)
+            if current == next { return }
         }
-        connections.sort { $0.id > $1.id }
+        queuedConnections[row.id] = next
+        if queuedConnections.count > 2200 { flushLists() } else { scheduleFlush() }
     }
 
     private func merge(_ row: Malachi_V2_LogView) {
-        guard !logs.contains(where: { $0.id == row.id }) else { return }
-        logs.append(LogRow(id: row.id, unixMs: row.unixMs, level: row.level, message: redact(row.message)))
-        logs.sort { $0.id > $1.id }
-        if logs.count > 1000 { logs.removeLast(logs.count - 1000) }
+        guard queuedLogs[row.id] == nil else { return }
+        queuedLogs[row.id] = LogRow(id: row.id, unixMs: row.unixMs, level: row.level, message: redact(row.message))
+        if queuedLogs.count > 1200 { flushLists() } else { scheduleFlush() }
+    }
+
+    // Coalesce a burst into one sorted publication. Control replies are never delayed.
+    private func scheduleFlush() {
+        guard !flushPending else { return }
+        flushPending = true
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(100))
+            self?.flushPending = false
+            self?.flushLists()
+        }
+    }
+
+    private func flushLists() {
+        var closed = 0
+        let ordered = queuedConnections.values.sorted { $0.id > $1.id }.filter { row in
+            if row.active { return true }
+            closed += 1
+            if closed <= 400 { return true }
+            queuedConnections.removeValue(forKey: row.id)
+            return false
+        }
+        if connections != ordered { connections = ordered }
+        if page == .logs {
+            let recent = queuedLogs.values.sorted { $0.id > $1.id }
+            for row in recent.dropFirst(1000) { queuedLogs.removeValue(forKey: row.id) }
+            let rows = Array(recent.prefix(1000))
+            if logs != rows { logs = rows }
+        }
+    }
+
+    private func sampleConnections() {
+        guard running, !busy, !livePending, page == .connections || page == .overview else { return }
+        livePending = true
+        var request = Malachi_V2_PageRequest()
+        request.section = .connections
+        request.limit = pageLimit
+        request.activeOnly = true
+        if let nextLiveID { request.beforeID = nextLiveID }
+        bridge.submit(.page(request), ifGeneration: nil, kind: .live)
     }
 
     private func merge(_ sample: Malachi_V2_Traffic) {
-        if sample.uploadTotal > traffic.upload { traffic.upload = sample.uploadTotal }
-        if sample.downloadTotal > traffic.download { traffic.download = sample.downloadTotal }
-        if sample.rateSampleID >= traffic.rateSample {
-            traffic.rateSample = sample.rateSampleID
-            traffic.uploadSpeed = sample.uploadBytesPerSecond
-            traffic.downloadSpeed = sample.downloadBytesPerSecond
+        var next = traffic
+        next.upload = max(next.upload, sample.uploadTotal)
+        next.download = max(next.download, sample.downloadTotal)
+        if sample.rateSampleID > traffic.rateSample {
+            next.rateSample = sample.rateSampleID
+            next.uploadSpeed = sample.uploadBytesPerSecond
+            next.downloadSpeed = sample.downloadBytesPerSecond
+            sampleConnections()
             speedTick += 1
             speeds.append(RateSample(
                 id: speedTick,
@@ -791,21 +979,41 @@ final class AppModel: ObservableObject {
             ))
             if speeds.count > 60 { speeds.removeFirst(speeds.count - 60) }
         }
+        if next != traffic { traffic = next }
+    }
+
+    private func refreshGroups() {
+        guard hasConfig else { return }
+        if groupLoadPending { groupLoadAgain = true; return }
+        groupLoadPending = true
+        requestPage(.groups, offset: 0, before: nil, group: "", activeOnly: false, replace: true)
+    }
+
+    private func refreshProxies() {
+        guard hasConfig else { return }
+        if reloadingProxies { proxiesAgain = true; return }
+        reloadingProxies = true
+        requestPage(.proxies, offset: 0, before: nil, group: "", activeOnly: false, replace: true)
     }
 
     private func reloadCatalog() {
-        proxies = []
-        groups = []
-        rules = []
-        warnings = []
-        members = [:]
-        memberQueue = []
-        for section: Malachi_V2_Section in [.proxies, .groups, .rules, .warnings] {
+        clearCatalog()
+        refreshProxies()
+        refreshGroups()
+        for section: Malachi_V2_Section in [.rules, .warnings] {
             requestPage(section, offset: 0, before: nil, group: "", activeOnly: false, replace: true)
         }
     }
 
     private func clearCatalog() {
+        proxyIndex.removeAll()
+        groupIndex.removeAll()
+        groupBuffer.removeAll()
+        membersInFlight = false
+        groupLoadPending = false
+        groupLoadAgain = false
+        reloadingProxies = false
+        proxiesAgain = false
         proxies = []
         groups = []
         rules = []
@@ -854,9 +1062,9 @@ final class AppModel: ObservableObject {
     private func publishEvents() {
         var filter = Malachi_V2_EventFilter()
         filter.traffic = true
-        filter.connections = page == .connections
+        filter.connections = true
         filter.logs = page == .logs
-        filter.delays = page == .policies
+        filter.delays = true
         bridge.submit(.events(filter), ifGeneration: nil, kind: .events)
     }
 
@@ -868,20 +1076,33 @@ final class AppModel: ObservableObject {
     }
 
     private func restoreProfile() {
-        guard let name = UserDefaults.standard.string(forKey: "activeProfile"),
+        guard let name = defaults.string(forKey: "activeProfile"),
               let text = loadProfile(name) else { return }
-        commit(text, name: name, startAfter: startWhenReady)
+        commit(text, name: name, startAfter: startWhenReady, save: false)
     }
 
-    private func rememberApplied(_ text: String, name: String) {
-        let file = name.isEmpty ? "未命名.yaml" : name
+    private func rememberApplied(_ text: String, name: String, save: Bool) {
+        // Only a successful Apply reply is allowed to advance the active text.
         activeYAML = text
-        profileName = file
-        let url = profilesURL().appendingPathComponent(file)
-        try? text.write(to: url, atomically: true, encoding: .utf8)
-        UserDefaults.standard.set(file, forKey: "activeProfile")
-        reloadProfiles()
-        banner = ""
+        profileName = name
+        managed = ManagedProfile(text)
+        lastUpdate = nil
+        do {
+            if save { try store.save(text, as: name) }
+            if let managed, let last = store.lastUpdate(name, source: managed) {
+                let when = save ? Date() : last
+                if save { try store.setSchedule(name, source: managed, date: when) }
+                lastUpdate = when
+            } else if save {
+                try store.setSchedule(name, source: nil)
+            }
+            defaults.set(name, forKey: "activeProfile")
+            nextRefreshAttempt = .distantPast
+            reloadProfiles()
+            if systemProxy != .restorePending { banner = "" }
+        } catch {
+            banner = "配置已在内核生效，但未能保存配置或更新计划。请检查配置目录的写入权限。"
+        }
     }
 
     private func listenPatch() throws -> ListenPatch {
@@ -907,26 +1128,20 @@ final class AppModel: ObservableObject {
         )
     }
 
-    private func profilesURL() -> URL {
-        supportURL.appendingPathComponent("profiles", isDirectory: true)
-    }
-
-    private func reloadProfiles() {
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: profilesURL().path)) ?? []
-        profileFiles = files.filter { $0.hasSuffix(".yaml") || $0.hasSuffix(".yml") }.sorted()
-    }
+    private func reloadProfiles() { profileFiles = store.files() }
 
     private func loadProfile(_ name: String) -> String? {
-        try? String(contentsOf: profilesURL().appendingPathComponent(name), encoding: .utf8)
+        do { return try store.load(name) }
+        catch { banner = "无法读取配置文件，请重新导入。"; return nil }
     }
 
     private func profileFileName(_ name: String, converted: Bool) -> String {
-        var file = name.isEmpty ? "未命名" : name
+        var file = name.isEmpty ? "未命名" : (name as NSString).lastPathComponent
         if converted {
             file = (file as NSString).deletingPathExtension
         }
         if !file.hasSuffix(".yaml"), !file.hasSuffix(".yml") { file += ".yaml" }
-        return file
+        return file.hasPrefix(".") || file.utf8.count > 255 ? "导入-\(UUID().uuidString.prefix(8)).yaml" : file
     }
 
     private func profileName(from url: String) -> String {

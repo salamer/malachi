@@ -34,6 +34,7 @@ async fn main() {
     failed += check("HTTP CONNECT 直连", http_connect_direct()).await;
     failed += check("HTTP 绝对 URL 转发", http_absolute()).await;
     failed += check("AnyTLS TCP 会话复用", anytls_reuse()).await;
+    failed += check("AnyTLS 八路并发双向大数据回显", anytls_bulk()).await;
     failed += check("AnyTLS UDP over TCP v2", anytls_udp()).await;
     failed += check("Shadowsocks TCP", shadowsocks_tcp()).await;
     failed += check("Trojan TCP", trojan_tcp()).await;
@@ -46,7 +47,7 @@ async fn main() {
     failed += check("DNS TCP/UDP 监听与绑定回滚", dns_and_rollback()).await;
     failed += check("HTTP 上游保留 CONNECT 后首包", http_upstream_banner()).await;
     if failed == 0 {
-        println!("全部 {count} 项通过", count = 16);
+        println!("全部 {count} 项通过", count = 17);
     } else {
         eprintln!("{failed} 项失败");
         std::process::exit(1);
@@ -154,6 +155,38 @@ async fn anytls_reuse() -> Result<(), String> {
     Ok(())
 }
 
+async fn anytls_bulk() -> Result<(), String> {
+    let echo = echo_tcp().await?;
+    let (server_port, _) = anytls_server("secret").await?;
+    let engine = test_engine().await;
+    let port = free_port().await?;
+    apply_and_start(&engine, &anytls_yaml(port, server_port, "secret"), "bulk").await?;
+    let mut workers = tokio::task::JoinSet::new();
+    for id in 0..8u8 {
+        workers.spawn(async move {
+            let mut sock = socks_connect(port, "127.0.0.1", echo).await?;
+            let (mut reader, mut writer) = sock.split();
+            // Use unique payloads and an unaligned final frame. Read and write
+            // concurrently so a full receiving window cannot deadlock the test.
+            let bytes: Vec<_> = (0..(512 * 1024 + 37))
+                .map(|i: usize| ((i * 31 + i / 257) as u8).wrapping_add(id))
+                .collect();
+            let mut recv = vec![0; bytes.len()];
+            tokio::try_join!(writer.write_all(&bytes), reader.read_exact(&mut recv))
+                .map_err(|e| e.to_string())?;
+            if bytes != recv {
+                return Err(format!("连接 {id} 的回显内容不一致"));
+            }
+            Ok::<(), String>(())
+        });
+    }
+    while let Some(result) = workers.join_next().await {
+        result.map_err(|e| e.to_string())??;
+    }
+    engine.stop().await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 async fn anytls_udp() -> Result<(), String> {
     let echo = echo_udp().await?;
     let (server_port, _) = anytls_server("secret").await?;
@@ -231,7 +264,7 @@ async fn reject_and_keep() -> Result<(), String> {
         return Err(format!("期望拒绝 vmess，实际：{err}"));
     }
     exchange_socks(port, echo, b"stay").await?;
-    let geo = "mixed-port: 9\nrules:\n  - GEOIP,CN,DIRECT\n";
+    let geo = "mixed-port: 9\nrules:\n  - GEOIP,ZZ,DIRECT\n";
     let err = engine
         .apply(geo, "geo", None)
         .await
@@ -268,9 +301,8 @@ async fn hot_reload_keeps_tcp() -> Result<(), String> {
     if &buf != b"bbbb" {
         return Err("热重载后旧连接数据不符".into());
     }
-    match socks_connect(port, "127.0.0.1", echo).await {
-        Ok(_) => return Err("新连接本应被 REJECT".into()),
-        Err(_) => {}
+    if socks_connect(port, "127.0.0.1", echo).await.is_ok() {
+        return Err("新连接本应被 REJECT".into());
     }
     engine.stop().await.map_err(|e| e.to_string())?;
     Ok(())
@@ -540,9 +572,7 @@ fn inspect_profile(path: &Path) -> Result<(), String> {
     if strict.format == Format::Surge && !strict.applicable {
         let converted = inspect(&config, Format::Surge, true);
         print_inspection("nodes-only", &converted);
-        if !converted.applicable {
-            return Err("节点与策略组转换验证失败".into());
-        }
+        return Err("完整配置验证失败。仅节点预检结果已单列。".into());
     } else if !strict.applicable {
         return Err("配置验证失败".into());
     }
@@ -941,10 +971,7 @@ async fn echo_tcp() -> Result<u16, String> {
             };
             tokio::spawn(async move {
                 let mut buf = [0u8; 1024];
-                loop {
-                    let Ok(n) = socket.read(&mut buf).await else {
-                        break;
-                    };
+                while let Ok(n) = socket.read(&mut buf).await {
                     if n == 0 {
                         break;
                     }
@@ -1012,7 +1039,7 @@ async fn anytls_server(password: &str) -> Result<(u16, Arc<AtomicUsize>), String
                     return;
                 };
                 counter.fetch_add(1, Ordering::Relaxed);
-                if anytls_session(&mut tls, &expected).await.is_err() {}
+                let _ = anytls_session(&mut tls, &expected).await;
             });
         }
     });
@@ -1103,7 +1130,7 @@ async fn anytls_session(
             }
         }
     };
-    tokio::join!(read, write);
+    tokio::select! { _ = read => {}, _ = write => {} }
     Ok(())
 }
 
@@ -1301,10 +1328,7 @@ async fn ss_handle(socket: &mut TcpStream, key: &[u8]) -> Result<(), String> {
     let download = async {
         let mut buf = [0u8; 1024];
         let mut first = true;
-        loop {
-            let Ok(n) = remote_read.read(&mut buf).await else {
-                break;
-            };
+        while let Ok(n) = remote_read.read(&mut buf).await {
             if n == 0 {
                 break;
             }

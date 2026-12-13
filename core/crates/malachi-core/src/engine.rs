@@ -69,7 +69,32 @@ pub struct Engine {
     cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
 }
 
+fn selections(runtime: &Runtime) -> HashMap<String, String> {
+    runtime
+        .groups
+        .iter()
+        .filter(|(_, g)| g.config.kind == GroupKind::Select)
+        .map(|(name, g)| (name.clone(), g.selected.lock().clone()))
+        .collect()
+}
+
 impl Engine {
+    fn selection_path(&self, profile: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let key = hex::encode(Sha256::digest(profile.as_bytes()));
+        self.data_dir.join("selections").join(format!("{key}.json"))
+    }
+
+    async fn load_selections(&self, profile: &str) -> HashMap<String, String> {
+        if profile.is_empty() {
+            return HashMap::new();
+        }
+        match crate::storage::read_bounded(&self.selection_path(profile), 1024 * 1024).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(_) => HashMap::new(),
+        }
+    }
+
     pub async fn new(data_dir: PathBuf) -> Arc<Self> {
         let (events, _) = broadcast::channel(512);
         let monitor = Arc::new(Monitor::new(events.clone()));
@@ -155,26 +180,34 @@ impl Engine {
         profile: String,
         listen: Option<ListenOverride>,
     ) -> Result<StateSnap> {
+        self.apply_cancellable(yaml, profile, listen, &CancellationToken::new())
+            .await
+    }
+
+    /// FFI shutdown may interrupt resource downloads. Once the listener and
+    /// system proxy commit begins, always finish it before restoring anything.
+    pub async fn apply_cancellable(
+        self: &Arc<Self>,
+        yaml: String,
+        profile: String,
+        listen: Option<ListenOverride>,
+        cancel: &CancellationToken,
+    ) -> Result<StateSnap> {
         if profile.len() > 256 || profile.chars().any(char::is_control) {
             return Err(Error::new("配置名称长度或字符无效"));
         }
         let mut control = self.control.lock().await;
         let current = self.active();
-        let saved: HashMap<_, _> = current
+        let previous = current
             .as_ref()
-            .filter(|active| active.config.profile == profile)
-            .map(|active| {
-                active
-                    .config
-                    .runtime
-                    .groups
-                    .iter()
-                    .filter(|(_, group)| group.config.kind == GroupKind::Select)
-                    .map(|(name, group)| (name.clone(), group.selected.lock().clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut config = config::parse_config(&yaml)
+            .filter(|active| active.config.profile == profile);
+        let saved = match previous {
+            Some(active) => selections(&active.config.runtime),
+            None => self.load_selections(&profile).await,
+        };
+        let mut config = tokio::task::spawn_blocking(move || config::parse_config(&yaml))
+            .await
+            .map_err(|_| Error::with_kind(ErrorKind::Internal, "配置解析任务中断"))?
             .map_err(|err| err.as_kind(ErrorKind::ConfigInvalid))?;
         if !config.has_listener_setting
             && listen.as_ref().is_none_or(|item| {
@@ -191,9 +224,12 @@ impl Engine {
                 .warnings
                 .push("已允许局域网访问，且未设置认证或来源网段限制".into());
         }
-        crate::ruleset::hydrate(&mut config, &self.data_dir)
-            .await
-            .map_err(|err| err.as_kind(ErrorKind::ConfigInvalid))?;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::new("已取消配置更新")),
+            result = crate::ruleset::hydrate(&mut config,&self.data_dir) =>
+                result.map_err(|err|err.as_kind(ErrorKind::ConfigInvalid))?,
+        }
         let runtime = tokio::task::spawn_blocking(move || {
             config::validate_semantics(&config)?;
             Runtime::compile(&config, &saved)
@@ -202,6 +238,9 @@ impl Engine {
         .map_err(|_| Error::with_kind(ErrorKind::Internal, "配置编译任务中断"))?
         .map_err(|err| err.as_kind(ErrorKind::ConfigInvalid))?;
 
+        if cancel.is_cancelled() {
+            return Err(Error::new("已取消配置更新"));
+        }
         let stage = if control.run.is_some() {
             Some(control.listeners.stage(&runtime).await?)
         } else {
@@ -216,7 +255,10 @@ impl Engine {
         }
 
         let id = current.as_ref().map_or(1, |old| old.config.id + 1);
-        let mode = runtime.config_mode;
+        // A listener override or managed refresh should not reset the UI mode.
+        let mode = previous
+            .filter(|old| old.config.runtime.config_mode == runtime.config_mode)
+            .map_or(runtime.config_mode, |old| old.mode);
         let config = Arc::new(Generation {
             id,
             profile,
@@ -296,6 +338,18 @@ impl Engine {
         let control = self.control.lock().await;
         let active = self.require_active()?;
         active.config.runtime.select(group, proxy)?;
+        if !active.config.profile.is_empty() {
+            let path = self.selection_path(&active.config.profile);
+            let choices = selections(&active.config.runtime);
+            let saved = match serde_json::to_vec(&choices) {
+                Ok(bytes) => crate::storage::replace(&path, &bytes).await.is_ok(),
+                Err(_) => false,
+            };
+            if !saved {
+                self.monitor
+                    .log(LogLevel::Warning, "策略已切换，但无法保存到磁盘");
+            }
+        }
         Ok(self.publish(&control))
     }
 
@@ -385,10 +439,10 @@ impl Engine {
         network: Network,
         mut target: Target,
     ) -> Result<Meta> {
-        if let Host::Ip(ip) = target.host {
-            if let Some(domain) = active.config.dns.restore_fake(ip)? {
-                target.host = Host::Domain(domain);
-            }
+        if let Host::Ip(ip) = target.host
+            && let Some(domain) = active.config.dns.restore_fake(ip)?
+        {
+            target.host = Host::Domain(domain);
         }
         if target.port == 0 {
             return Err(Error::new("目标端口必须大于零"));
@@ -421,7 +475,7 @@ impl Engine {
         meta: &Meta,
     ) -> Result<TcpSession> {
         let config = &active.config;
-        let choice = runtime::choose(&config.runtime, &config.dns, active.mode, meta).await;
+        let choice = runtime::choose(&config.runtime, &config.dns, active.mode, meta).await?;
         if choice.unmatched {
             self.monitor.log(LogLevel::Info, "规则未命中，使用 DIRECT");
         }
@@ -561,7 +615,7 @@ impl Engine {
     ) -> Result<(UdpTransport, TrafficHandle, ConnectionGuard)> {
         tokio::time::timeout(SETUP_TIMEOUT, async {
             let config = &active.config;
-            let choice = runtime::choose(&config.runtime, &config.dns, active.mode, meta).await;
+            let choice = runtime::choose(&config.runtime, &config.dns, active.mode, meta).await?;
             if choice.unmatched {
                 self.monitor.log(LogLevel::Info, "UDP 规则未命中，使用 DIRECT");
             }

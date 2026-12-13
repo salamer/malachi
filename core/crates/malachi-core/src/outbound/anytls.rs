@@ -203,7 +203,12 @@ impl AnyTlsPool {
 
     fn take_idle(&self) -> Option<Arc<Session>> {
         let mut idle = self.idle.lock();
+        let timeout = self.cfg.idle_timeout.max(Duration::from_secs(5));
         while let Some(session) = idle.pop() {
+            if session.idle_since.lock().elapsed() >= timeout && idle.len() >= self.cfg.min_idle {
+                session.cancel.cancel();
+                continue;
+            }
             if !session.cancel.is_cancelled() {
                 return Some(session);
             }
@@ -376,11 +381,10 @@ impl AnyTlsPool {
             }
         });
 
-        connection.reuse = true;
         let version = session.server_version.load(Ordering::Relaxed);
         if version == 0 {
             tokio::select! {
-                result = &mut ack => { receive_ack(result)?; return Ok(Box::new(connection)); }
+                result = &mut ack => { receive_ack(result)?; connection.reuse = true; return Ok(Box::new(connection)); }
                 _ = session.negotiated.notified() => {},
                 _ = tokio::time::sleep(Duration::from_millis(600)) => {},
             }
@@ -402,6 +406,7 @@ impl AnyTlsPool {
                 }
             }
         }
+        connection.reuse = true;
         Ok(Box::new(connection))
     }
 }
@@ -471,38 +476,39 @@ async fn write_conn<W: AsyncWrite + Unpin>(
     let pkt = *pkt_counter;
     let current = padding.read().clone();
     if pkt < current.stop {
+        let mut start = 0usize;
         for size in current.sizes(pkt) {
             if size == -1 {
-                if data.is_empty() {
+                if start == data.len() {
                     break;
                 }
                 continue;
             }
             let size = size as usize;
-            let remain = data.len();
+            let remain = data.len() - start;
             if remain > size {
-                io.write_all(&data[..size]).await?;
-                data = data[size..].to_vec();
+                io.write_all(&data[start..start + size]).await?;
+                start += size;
             } else if remain > 0 {
-                let padding_len = size as isize - remain as isize - 7;
-                if padding_len > 0 {
-                    let mut waste = vec![0u8; 7 + padding_len as usize];
-                    waste[0] = CMD_WASTE;
-                    waste[5..7].copy_from_slice(&(padding_len as u16).to_be_bytes());
-                    data.extend_from_slice(&waste);
+                if let Some(len) = size.checked_sub(remain + 7).filter(|n| *n > 0) {
+                    data.extend_from_slice(&[CMD_WASTE, 0, 0, 0, 0]);
+                    data.extend_from_slice(&(len as u16).to_be_bytes());
+                    data.resize(data.len() + len, 0);
                 }
+                io.write_all(&data[start..]).await?;
+                data.clear();
+                start = 0;
+            } else {
+                data.resize(7 + size, 0);
+                data[0] = CMD_WASTE;
+                data[5..7].copy_from_slice(&(size as u16).to_be_bytes());
                 io.write_all(&data).await?;
                 data.clear();
-            } else {
-                let mut waste = vec![0u8; 7 + size];
-                waste[0] = CMD_WASTE;
-                let len = u16::try_from(size).unwrap_or(u16::MAX);
-                waste[5..7].copy_from_slice(&len.to_be_bytes());
-                io.write_all(&waste).await?;
+                start = 0;
             }
         }
-        if !data.is_empty() {
-            io.write_all(&data).await?;
+        if start < data.len() {
+            io.write_all(&data[start..]).await?;
         }
         return Ok(());
     }
@@ -532,10 +538,9 @@ async fn reader_loop(
                     .and_then(|slot| slot.to_app.take());
                 if let Some(mut writer) = writer
                     && writer.write_all(&data).await.is_ok()
+                    && let Some(slot) = session.streams.lock().get_mut(&sid)
                 {
-                    if let Some(slot) = session.streams.lock().get_mut(&sid) {
-                        slot.to_app = Some(writer);
-                    }
+                    slot.to_app = Some(writer);
                 }
             }
             CMD_FIN => close_stream(session, sid, "AnyTLS 上游关闭了流"),

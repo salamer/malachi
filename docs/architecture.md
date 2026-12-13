@@ -1,8 +1,8 @@
 # Malachi 架构与设计
 
-本文描述 Malachi 0.2 的系统结构、控制面与数据面、配置生命周期，以及界面和内核之间的契约。实现以 `proto/malachi.proto`、`core/crates/malachi-ffi/include/malachi.h` 和 `core/crates/malachi-core` 为准。操作步骤见仓库根目录的 [README.md](../README.md)，内核行为摘要见 [core/README.md](../core/README.md)，界面接入步骤见 [SWIFT_UI_REQUIREMENTS.md](../SWIFT_UI_REQUIREMENTS.md)。
+本文描述 Malachi 0.3 的系统结构、控制面与数据面、配置生命周期，以及界面和内核之间的契约。实现以 `proto/malachi.proto`、`core/crates/malachi-ffi/include/malachi.h` 和 `core/crates/malachi-core` 为准。操作步骤见仓库根目录的 [README.md](../README.md)，内核行为摘要见 [core/README.md](../core/README.md)，界面接入步骤见 [SWIFT_UI_REQUIREMENTS.md](../SWIFT_UI_REQUIREMENTS.md)。
 
-当前版本号是 `0.2.0`。C ABI 与 Protobuf 主版本都是 2。目标平台是 Apple Silicon、macOS 14 及以上。Linux 可以编译并跑内核、FFI 和协议回显，系统代理只在 macOS 上生效。
+当前版本号是 `0.3.0`。C ABI 与 Protobuf 主版本都是 2。目标平台是 Apple Silicon、macOS 14 及以上。Linux 可以编译并跑内核、FFI 和协议回显，系统代理只在 macOS 上生效。
 
 ## 1. 要解决的问题
 
@@ -97,7 +97,7 @@ Malachi.app
 
 ### 5.1 C ABI
 
-头文件是 `core/crates/malachi-ffi/include/malachi.h`。Swift 用 `@_silgen_name` 直接对这六个符号，不经过 Objective-C 桥接头。消息是 `proto/malachi.proto` 的 Protobuf 字节，没有长度前缀。Rust 用 prost 生成类型，Swift 用同一份 proto 和 SwiftProtobuf 1.43.0 生成 `app/Sources/Malachi/Generated/malachi.pb.swift`。两边只共享线格式。
+头文件是 `core/crates/malachi-ffi/include/malachi.h`。Swift 通过 `CMalachi` 的 Clang module map 导入六个函数，编译器直接核对 C 头文件的声明。消息是 `proto/malachi.proto` 的 Protobuf 字节，没有长度前缀。Rust 用 prost 生成类型，Swift 用同一份 proto 和 SwiftProtobuf 1.43.0 生成 `app/Sources/Malachi/Generated/malachi.pb.swift`。两边只共享线格式。
 
 | 函数 | 行为 |
 | --- | --- |
@@ -267,7 +267,7 @@ Start
   已经在跑时是空操作，返回当前状态
 ```
 
-Inspect 和 Apply 分开。订阅下载也只返回正文和格式，不自动替换正在跑的配置。订阅开头的 `#!MANAGED-CONFIG` 不会自动刷新。
+Inspect 和 Apply 分开。订阅下载也只返回正文和格式，不自动替换正在跑的配置。完整导入合法的 HTTPS 托管头后，用户可启用当前配置的周期更新。Swift 每 30 秒检查是否到期。下载和检查都绑定配置名、代号与来源，丢弃过期应答。自动更新要求托管头与来源保持一致，出现新的 CONFIG_WARNING 时转为提示。失败后至少等 5 分钟再试。strict=true 仅手动更新。
 
 ### 7.1 格式
 
@@ -285,7 +285,7 @@ Inspect 和 Apply 分开。订阅下载也只返回正文和格式，不自动�
 
 根上出现非空且不认识的字段，解析失败。空值可以忽略。`external-ui` 一类纯界面字段记警告后跳过。节点上的未知字段同样失败，包括插件、`dialer-proxy`、非 TCP 传输。`dns.respect-rules: true` 失败，因为打开它会让 DNS 改走出站策略，当前实现不会把它改成直连。
 
-编译产物是 `Runtime`：按名字索引的叶节点、有序的策略组、规则、已展开的规则集、监听地址、DNS 计划和认证表。同一配置名再次 Apply 时，手动组里仍然有效的选择在本进程内沿用。自动组的胜者重新测。
+编译产物是 `Runtime`：按名字索引的叶节点、有序的策略组、规则、已展开的规则集、监听地址、DNS 计划和认证表。同名热重载优先使用当前手选项。切换或重启时从磁盘恢复，已失效成员会被排除。同名配置声明的默认模式未变时，保留当前模式。自动组的胜者重新测。
 
 配置里既没有监听字段、调用方也没覆盖端口时，补一个混合端口 7890。端口 0 表示禁用。三个代理端口不能重复，也不能和 DNS 的 TCP 端口在同一绑定上冲突。
 
@@ -310,12 +310,14 @@ Inspect 和 Apply 分开。订阅下载也只返回正文和格式，不自动�
 
 | 数据 | 谁写 | 位置 |
 | --- | --- | --- |
-| 配置原文、当前配置名 | Swift | `Application Support/Malachi/profiles`，以及 UserDefaults 里的 `activeProfile` |
-| 订阅 URL、User-Agent、启动后是否自动开始 | Swift | UserDefaults |
+| 已应用的 YAML、当前配置名 | Swift | `Application Support/Malachi/profiles`，以及 UserDefaults 里的 `activeProfile` |
+| User-Agent、启动后是否自动开始 | Swift | UserDefaults |
+| 托管订阅 URL、可选的自动更新记录 | Swift | YAML 首行与 `profiles/.managed` 中的私有文件。手工粘贴的 URL 不单独写入偏好设置 |
+| 手动组选择 | 内核 | `selections/<配置名的 SHA-256>.json` |
 | 规则集缓存、GEOIP CN 列表 | 内核，Apply 时 | `数据目录/rules` |
 | 系统代理恢复记录 | 内核，接管时 | `数据目录/system-proxy-backup.json` |
 
-内核不保存“当前选中的节点”到磁盘。手动组的选择只活在本进程这一份同名配置里。重启后界面若再次 Apply，选择回到配置顺序里的第一个成员，除非那次 Apply 发生在同一次打开之中。
+手选记录仅包含组名和成员名，按配置名隔离。空配置名不持久化。存储失败时当前选择仍在本次运行中生效，并写入警告。
 
 ## 8. 数据面
 
@@ -380,7 +382,7 @@ SOCKS5 支持 TCP CONNECT 和 UDP ASSOCIATE。UDP 中继绑在与入站连接对
 
 ### 8.4 拨号
 
-叶节点服务器的域名用系统解析器，不走配置里的 DNS 策略。这样节点地址不会被 Fake IP 或按域名分流的 DNS 缠住。解析结果最多取 32 个地址，实际拨号最多排 16 个。多个地址时每 250 毫秒再发起一个，谁先连上用谁。直连目标则走 `DnsEngine`：先 hosts，再缓存，再按策略选上游。
+启用 `use-local-host-item-for-proxy` 时，先按 Host 别名与静态 IP 改写叶节点的拨号地址，保留原始 TLS 名称。别名链最多 8 层，拒绝循环。其余节点域名使用系统解析器。解析结果最多取 32 个地址，实际拨号最多排 16 个。多个地址时每 250 毫秒再发起一个，谁先连上用谁。直连目标则走 `DnsEngine`：先 hosts，再缓存，再按策略选上游。
 
 DIRECT 的 TCP 走这条 DNS。DIRECT 的 UDP 解析出一个地址后 `connect` 上去。HTTP 上游只承载 TCP，方法是 `CONNECT`。SOCKS 上游可以带用户名密码，UDP 使用 UDP ASSOCIATE。
 
@@ -432,9 +434,13 @@ load-balance 的一致性哈希是 Blake3，输入是主机名、一个 0 字节
 | RULE-SET | 引用已展开的规则集名字 |
 | MATCH | 兜底 |
 
-`no-resolve` 只允许出现在 IP-CIDR、IP-CIDR6 和 GEOIP 上。目标还是域名且地址表为空时，这条规则要求解析。同一次选路里，DNS 查询最多做一次，结果复用给后面的 IP 规则。
+`no-resolve` 可用于 IP-CIDR、IP-CIDR6、GEOIP 和规则集。该标记禁止当前规则主动查询 DNS，仍可使用前序规则已经取得的地址。一次选路最多发起一次目标地址解析。普通 YAML 默认在解析失败时继续。Surge 默认中止该连接，显式 `FINAL,策略,dns-failed` 才会直接使用最终策略。
 
-规则集在 Apply 时展开，不在每条连接上现拉。提供者是 HTTPS 地址，缓存放在数据目录的 `rules` 下，文件名由规则集名字和 URL 的摘要决定。缓存还在 `interval` 内就直接用。过期则直连下载，最多两次，单文件 4 MiB。直连失败且有旧缓存时用旧缓存，并记警告。直连失败且没有缓存时，用配置里前三个节点各试一次下载。展开后的规则总数上限 25 万。无法识别的行跳过并计入警告。需要 GEOIP 而中国 IP 段下载和缓存都空时，Apply 失败。
+每个规则集只有一个策略，内部精确域名和后缀分别存入哈希表，按点分标签查后缀。IPv4 和 IPv6 各自合并重叠区间后做二分查找。正则、通配符、端口、网络等谓词保留逐条匹配。规则集以 Arc 共享，顶层依旧按声明顺序决策。
+
+规则集在 Apply 时检查缓存，独立 HTTPS 请求最多并发 6 个，整个资源装载阶段最多 90 秒。新鲜缓存直接复用。过期有合格缓存时给直连更新 4 秒，无缓存时给 12 秒。失败后优先使用已校验缓存并提示。无缓存的失败项尝试配置中的前三个节点，仍然无法取得有效资源就取消本次更新。取消准备不会发布新配置。单个文件先解析再原子替换，缓存更新以单个文件为单位。
+
+上限为 512 个来源、每份 4 MiB、每行 8 KiB、合计 25 万条子规则。空内容、HTML、无可用规则和已知规则语法错误都会导致该资源校验失败。部分未知子规则按跳过数量给出警告。`DOMAIN-SET` 中以点开头的项按后缀匹配，其余按完整域名匹配。
 
 GEOIP,CN 的地址表来自固定的三份 HTTPS 列表，同样缓存在 `rules`。
 
@@ -464,7 +470,7 @@ DNS 默认关闭。打开后同时提供 TCP 和 UDP，地址来自配置，默�
 3. NXDOMAIN 是有效答复，不触发 fallback。
 4. 单台上游 2.2 秒，整次查询 7 秒。并发查询许可 64，拿不到就失败。
 
-正向缓存最多 4096 条，TTL 封顶 300 秒。`hosts` 优先于上游，也优先于 Fake IP。
+同一代中并发请求相同域名和记录类型时共享进行中的查询，不跨配置复用。正向缓存最多 4096 条，TTL 封顶 300 秒。`hosts` 优先于上游，也优先于 Fake IP。
 
 增强模式：
 
@@ -497,9 +503,9 @@ Shadowsocks 的流加密使用 HKDF 从主密钥和盐导出子密钥。2022 的
 
 ## 12. 测速
 
-测速不占用转发许可，走单独的信号量，全局同时 12 个探测。后台周期按组的成员每 6 个一批。手动 `TestDelay` 也走这个信号量，并且可以分页：`offset` 和 `limit` 切成员列表，应答带 `next_offset`。
+测速不占用转发许可，走单独的信号量，全局同时 12 个探测。按空出的并发名额继续调度，按原顺序收集结果。手动 `TestDelay` 也走这个信号量，并且可以分页：`offset` 和 `limit` 切成员列表，应答带 `next_offset`。
 
-目标可以是节点名、组名，或空字符串。空字符串表示全部声明节点。默认 URL 是 `http://www.gstatic.com/generate_204`，默认超时 5 秒，允许范围 100 到 30000 毫秒。探测对目标做一次真实拨号，再发 HTTP GET。HTTPS URL 会在拨号之后再做一层证书校验的 TLS。状态码可按组的 `expected-status` 过滤。
+目标可以是节点名、组名，或空字符串。空字符串表示全部声明节点。未显式传 URL 时优先使用组内测试地址或全局 `proxy-test-url`，默认超时 5 秒，允许范围 100 到 30000 毫秒。探测对目标做一次真实拨号，再发 HTTP GET。HTTPS URL 会在拨号之后再做一层证书校验的 TLS。状态码可按组的 `expected-status` 过滤。
 
 采样记在这一代的 `Probes` 里，`sample_id` 在代内递增，并通过事件推到界面。Apply 换代之后，旧采样不再属于当前代。手动测速的应答代号是发起时钉住的代号，界面只在当前代展示。
 
@@ -542,9 +548,11 @@ url-test 在全部成功样本里取延迟最小的。fallback 取配置顺序�
 
 主窗口页面是概况、策略、连接、规则、日志、配置、设置。内容区用不透明的系统底色。侧栏和工具栏用系统玻璃，卡片不把桌面透出来。
 
-状态菜单的顺序固定：
+策略页左侧选择组，右侧显示完整选择路径、成员过滤、排序和测速。单次成员切换仅更新组摘要。成员和节点跨页缓存到本次配置代结束。连接和日志以 100 毫秒为窗口合并发布。
 
-1. 盾牌。运行时带上最近一次速率。
+状态菜单按需生成成员子菜单。菜单栏只在运行状态或流量变化时刷新。常用操作如下。
+
+1. 盾牌、实时速率、配置名称和系统代理开关。
 2. 出站模式：规则、全局、直接连接。
 3. 启动或停止。
 4. 手动组在前，自动组在后。组名在左，当前节点在右。GLOBAL 只在全局模式出现。
@@ -552,7 +560,7 @@ url-test 在全部成功样本里取延迟最小的。fallback 取配置顺序�
 6. 延迟颜色：300 毫秒以内绿色，更慢橙色，失败红色。
 7. 已保存配置、打开配置文件夹、重新加载。
 8. 连接、复制终端代理命令。
-9. 允许局域网、系统代理、日志级别。
+9. 允许局域网、日志级别。
 10. 打开主窗口、退出。
 
 导入文件先 Inspect。诊断展示等级、路径和行号。用户确认后才 Apply。Clash YAML 提交原文。Surge 提交 Inspect 返回的 YAML。严格检查失败时，可以另一次 Inspect 把 `surge_nodes_only` 设为真。订阅是 `FetchSubscription` 再走同一条 Inspect。Apply 成功之后，界面才把这份文本写成已保存配置。
@@ -599,10 +607,10 @@ url-test 在全部成功样本里取延迟最小的。fallback 取配置顺序�
 
 ## 18. 构建与验收
 
-需要 Apple Silicon、macOS 14 或更新、Rust 1.100 或更新、Swift 命令行工具和 `protoc`。部署目标是 `arm64-apple-macosx14.0`。产物 ad-hoc 签名。
+需要 Apple Silicon、macOS 14 或更新、Rust 1.100 或更新、Swift 6.2 或更新和 macOS SDK。常规构建使用已生成的 Swift 文件。仅 `--regenerate` 需要本机 `protoc`。部署目标是 `arm64-apple-macosx14.0`。产物 ad-hoc 签名。
 
 ```text
-protoc + protoc-gen-swift → malachi.pb.swift
+可选的 protoc + protoc-gen-swift → malachi.pb.swift
 cargo rustc --crate-type staticlib → libmalachi_ffi.a
 swiftc 应用源码 + SwiftProtobuf + libmalachi_ffi.a
         → dist/Malachi.app
@@ -610,7 +618,7 @@ swiftc 应用源码 + SwiftProtobuf + libmalachi_ffi.a
 
 `scripts/build-app.sh` 做上面整条链路。`scripts/build-core.sh` 只编静态库。原生系统库参数来自 `cargo rustc --print native-static-libs`。
 
-`malachi-testkit` 自己起协议对端，再经本机代理和 FFI 验收。覆盖 SOCKS TCP/UDP、HTTP CONNECT、绝对 URL、AnyTLS 复用和 UoT、Shadowsocks、Trojan、VLESS、坏配置保留旧配置、热重载保留已有 TCP、绑定失败回滚、同端口切换协议、FFI 启停和监控、DNS 监听，以及 HTTP 上游在 CONNECT 之后留下的首包。带一个文件参数时，testkit 只检查那份配置并打印节点、组和诊断计数。
+`malachi-testkit` 自己起协议对端，再经本机代理和 FFI 验收。覆盖 SOCKS TCP/UDP、HTTP CONNECT、绝对 URL、AnyTLS 复用、八路并发双向回显和 UoT、Shadowsocks、Trojan、VLESS、坏配置保留旧配置、热重载保留已有 TCP、绑定失败回滚、同端口切换协议、FFI 启停和监控、DNS 监听，以及 HTTP 上游在 CONNECT 之后留下的首包。带一个文件参数时，testkit 只检查那份配置并打印节点、组和诊断计数。
 
 系统代理的开启、换端口和恢复要在 Apple Silicon 的 macOS 上看。Linux 上的对应状态是不支持。
 
@@ -631,6 +639,7 @@ swiftc 应用源码 + SwiftProtobuf + libmalachi_ffi.a
 | `core/crates/malachi-core/src/config.rs` | YAML 子集和语义检查 |
 | `core/crates/malachi-core/src/profile.rs` | 格式识别和 Surge 转换 |
 | `core/crates/malachi-core/src/rules.rs` | 单条规则匹配 |
+| `core/crates/malachi-core/src/rule_index.rs` | 规则集域名和 CIDR 索引 |
 | `core/crates/malachi-core/src/ruleset.rs` | 规则集与 GEOIP,CN 的下载和缓存 |
 | `core/crates/malachi-core/src/dns.rs` | 上游、缓存、Fake IP |
 | `core/crates/malachi-core/src/outbound/` | 各协议和共享的 UDP over TCP |
@@ -638,6 +647,8 @@ swiftc 应用源码 + SwiftProtobuf + libmalachi_ffi.a
 | `core/crates/malachi-core/src/monitor.rs` | 连接、日志、流量 |
 | `app/Sources/Malachi/Bridge.swift` | 串行队列和 ABI |
 | `app/Sources/Malachi/Model.swift` | 版本合并、分页、导入 |
+| `app/Sources/Malachi/PoliciesView.swift` | 组、出口路径与测速 |
+| `app/Sources/Malachi/ProfileStore.swift` | 私有配置文件与更新计划 |
 | `app/Sources/Malachi/StatusMenu.swift` | 右上角菜单 |
 | `core/crates/malachi-testkit` | 本地对端和 FFI 验收 |
 | `examples/` | 直连示例、完整语法、Surge 语法 |
@@ -653,7 +664,7 @@ swiftc 应用源码 + SwiftProtobuf + libmalachi_ffi.a
 - Shadowsocks 2022 多用户 iPSK。
 - `dns.respect-rules: true`。
 - 除 `CN` 以外的 GEOIP。
-- 订阅的 `#!MANAGED-CONFIG` 自动刷新。
+- 托管配置过期后按 strict 强制停用。
 - 把 DNS 劫持写进系统路由表。
 
 `GEOIP,CN` 和 Surge 的 HTTPS `RULE-SET` 属于当前版本，在 Apply 时下载并参与匹配。

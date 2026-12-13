@@ -316,103 +316,6 @@ private struct RatePoint: Identifiable {
     var value: Double
 }
 
-struct PoliciesView: View {
-    @EnvironmentObject private var model: AppModel
-
-    var body: some View {
-        GlassScreen {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Text("手动组可以指定节点。测速、故障转移和负载均衡由内核选择。")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button(model.testing ? "测试中…" : "测试全部延迟") { model.test("") }
-                        .malachiGlassButton()
-                        .disabled(model.testing || !model.hasConfig)
-                }
-                if model.groups.isEmpty {
-                    ContentUnavailableView("没有策略组", systemImage: "point.3.connected.trianglepath.dotted", description: Text("导入配置后会显示在这里。"))
-                }
-                ForEach(model.groups) { group in
-                    groupCard(group)
-                }
-            }
-        }
-    }
-
-    private func groupCard(_ group: GroupRow) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(group.name).font(.headline)
-                    Text("\(kindTitle(group.kind)) · \(group.memberCount) 个成员")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if group.kind != "select" {
-                    Button("测速") { model.test(group.name) }
-                        .malachiGlassButton()
-                        .disabled(model.testing)
-                }
-            }
-            let names = model.members[group.name] ?? []
-            if names.isEmpty {
-                Text("正在读取成员")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            ForEach(names, id: \.self) { name in
-                proxyRow(group: group, name: name)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .malachiCard()
-    }
-
-    private func proxyRow(group: GroupRow, name: String) -> some View {
-        let proxy = model.proxies.first { $0.name == name }
-        let selected = group.now == name
-        return Button {
-            if group.kind == "select" { model.select(group: group.name, proxy: name) }
-        } label: {
-            HStack {
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(selected ? Color.accentColor : .secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(name)
-                    if let proxy, !proxy.server.isEmpty {
-                        Text("\(kindTitle(proxy.kind))  \(proxy.server):\(proxy.port)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else if name == "DIRECT" || name == "REJECT" {
-                        Text(name == "DIRECT" ? "直接连接" : "拒绝连接")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-                delayLabel(proxy)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(group.kind != "select")
-    }
-
-    @ViewBuilder private func delayLabel(_ proxy: ProxyRow?) -> some View {
-        if let proxy, let delay = proxy.delayMs {
-            Text("\(delay) ms")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(delay < 200 ? Color.green : (delay < 600 ? Color.orange : Color.red))
-        } else if let proxy, !proxy.error.isEmpty {
-            Text("失败").font(.caption).foregroundStyle(.red).help(proxy.error)
-        } else {
-            Text("—").font(.caption).foregroundStyle(.tertiary)
-        }
-    }
-}
-
 struct ConnectionsView: View {
     @EnvironmentObject private var model: AppModel
 
@@ -422,7 +325,9 @@ struct ConnectionsView: View {
                 && (model.connectionQuery.isEmpty
                     || connection.destination.localizedCaseInsensitiveContains(model.connectionQuery)
                     || connection.rule.localizedCaseInsensitiveContains(model.connectionQuery)
-                    || connection.host.localizedCaseInsensitiveContains(model.connectionQuery))
+                    || connection.host.localizedCaseInsensitiveContains(model.connectionQuery)
+                    || connection.leaf.localizedCaseInsensitiveContains(model.connectionQuery)
+                    || connection.chain.contains(where: { $0.localizedCaseInsensitiveContains(model.connectionQuery) }))
         }
     }
 
@@ -436,7 +341,7 @@ struct ConnectionsView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 180)
                 .onChange(of: model.showConnectionHistory) { _, _ in model.refreshHistory() }
-                TextField("搜索目标或规则", text: $model.connectionQuery)
+                TextField("搜索目标、规则、策略或出口", text: $model.connectionQuery)
                     .textFieldStyle(.roundedBorder)
                 if model.connectionsHaveMore {
                     Button("更早的连接") { model.loadMoreConnections() }
@@ -448,9 +353,15 @@ struct ConnectionsView: View {
                 TableColumn("目标") { Text($0.destination).lineLimit(1) }
                 TableColumn("网络") { Text($0.network) }.width(52)
                 TableColumn("规则") { Text($0.rule).lineLimit(1) }
-                TableColumn("策略") { Text($0.policy).lineLimit(1) }.width(90)
+                TableColumn("策略") { row in
+                    if model.group(named: row.policy) != nil {
+                        Button(row.policy) { model.showPolicy(row.policy) }.buttonStyle(.link).lineLimit(1)
+                    } else { Text(row.policy).lineLimit(1) }
+                }.width(90)
                 TableColumn("出口") { Text($0.leaf).lineLimit(1) }.width(110)
-                TableColumn("路径") { Text($0.chain.joined(separator: " → ")).lineLimit(1) }
+                TableColumn("路径") { row in
+                    Text(row.chain.joined(separator: " → ")).lineLimit(1).help(row.chain.joined(separator: " → "))
+                }
                 TableColumn("上传") { Text(formatBytes($0.upload)).monospacedDigit() }.width(72)
                 TableColumn("下载") { Text(formatBytes($0.download)).monospacedDigit() }.width(72)
                 TableColumn("") { connection in
@@ -477,13 +388,17 @@ struct RulesView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            TextField("搜索规则", text: $model.ruleQuery)
+            TextField("搜索规则、规则集或策略", text: $model.ruleQuery)
                 .textFieldStyle(.roundedBorder)
                 .padding(12)
             Table(rows) {
                 TableColumn("类型") { Text($0.type) }.width(150)
                 TableColumn("内容") { Text($0.payload).lineLimit(1) }
-                TableColumn("策略") { Text($0.target) }.width(140)
+                TableColumn("策略") { row in
+                    if model.group(named: row.target) != nil {
+                        Button(row.target) { model.showPolicy(row.target) }.buttonStyle(.link)
+                    } else { Text(row.target) }
+                }.width(140)
             }
         }
     }
@@ -562,11 +477,11 @@ struct ProfilesView: View {
                     Button("Surge 示例") { model.useBundled(resource: "config.surge", ext: "conf", name: "Surge 示例.conf") }
                         .malachiGlassButton()
                     Spacer()
-                }
+                }.disabled(model.busy)
                 VStack(alignment: .leading, spacing: 10) {
                     Text("HTTPS 订阅").font(.headline)
                     HStack {
-                        TextField("https://example.com/config.yaml", text: $model.subscriptionURL)
+                        SecureField("订阅地址（HTTPS）", text: $model.subscriptionURL)
                             .textFieldStyle(.roundedBorder)
                         TextField("User-Agent", text: $model.userAgent)
                             .textFieldStyle(.roundedBorder)
@@ -580,6 +495,30 @@ struct ProfilesView: View {
                         .foregroundStyle(.secondary)
                 }
                 .malachiCard()
+                if let managed = model.managed {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("托管配置", systemImage: "arrow.triangle.2.circlepath").font(.headline)
+                            Text(model.profileName).lineLimit(1).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("检查更新") { model.refreshManaged() }.disabled(model.busy)
+                        }
+                        if managed.strict {
+                            Text("此配置声明 strict=true。目前仅支持手动检查更新，过期后不会强制停用。")
+                                .font(.caption).foregroundStyle(.orange)
+                        } else {
+                            Toggle("运行 Malachi 时\(managed.frequency)自动更新",
+                                   isOn: Binding(get: { model.lastUpdate != nil }, set: { model.setAutomaticRefresh($0) }))
+                                .disabled(model.busy)
+                            if let last = model.lastUpdate {
+                                Text("下次检查不早于 " + last.addingTimeInterval(Double(managed.interval)).formatted())
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Text("仅更新当前配置。来源变更、校验失败或下载失败时保留现有配置。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.malachiCard()
+                }
                 if model.profileFiles.isEmpty {
                     ContentUnavailableView("没有已保存的配置", systemImage: "doc", description: Text("导入或下载后会出现在这里。"))
                 } else {
@@ -603,8 +542,12 @@ struct ProfilesView: View {
         }
         .fileImporter(isPresented: $model.showImporter, allowedContentTypes: importTypes) { result in
             guard case .success(let url) = result else { return }
-            guard url.startAccessingSecurityScopedResource() else { return }
-            defer { url.stopAccessingSecurityScopedResource() }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 8 * 1024 * 1024 else {
+                model.banner = "无法读取文件大小或配置超过 8 MiB。"
+                return
+            }
             if let text = try? String(contentsOf: url, encoding: .utf8) {
                 model.importFile(text, name: url.lastPathComponent)
             } else {
@@ -623,6 +566,10 @@ struct InspectionView: View {
             Text(title).font(.title3.weight(.semibold))
             Text("\(sheet.proxyCount) 个节点，\(sheet.groupCount) 个策略组，\(sheet.ruleCount) 条规则")
                 .foregroundStyle(.secondary)
+            if !sheet.nodesOnly, let managed = ManagedProfile(sheet.source) {
+                Label("托管配置 · \(managed.frequency)检查一次，可在应用后开启", systemImage: "clock")
+                    .font(.callout)
+            }
             if sheet.nodesOnly {
                 Text("只导入节点和策略组。省略的规则会换成 MATCH,REJECT。应用后可以改规则，或切换出站模式。")
                     .font(.callout)
@@ -715,10 +662,8 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("启动").font(.headline)
                     Toggle("打开应用后启动代理", isOn: $model.startWhenReady)
-                        .onChange(of: model.startWhenReady) { _, value in
-                            UserDefaults.standard.set(value, forKey: "startWhenReady")
-                        }
-                    Text("内核 \(model.coreVersion.isEmpty ? "0.2.0" : model.coreVersion)。流量在 Rust 里转发，界面只提交命令。")
+                        .onChange(of: model.startWhenReady) { _, _ in model.saveStartupPreference() }
+                    Text("内核 \(model.coreVersion.isEmpty ? "0.3.0" : model.coreVersion)。流量在 Rust 里转发，界面只提交命令。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

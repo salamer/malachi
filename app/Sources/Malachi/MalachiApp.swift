@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static var bridge: MalachiBridge?
     @MainActor static let status = StatusMenu()
@@ -19,8 +20,8 @@ private struct WindowOpener: View {
         Color.clear
             .frame(width: 0, height: 0)
             .onAppear {
-                model.present = { page in
-                    model.selectPage(page)
+                model.present = { [weak model, openWindow] page in
+                    model?.selectPage(page)
                     openWindow(id: "main")
                     NSApp.activate()
                 }
@@ -31,7 +32,14 @@ private struct WindowOpener: View {
 @main
 struct MalachiApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var model = AppModel()
+    @StateObject private var model: AppModel
+
+    init() {
+        let model = AppModel()
+        _model = StateObject(wrappedValue: model)
+        AppDelegate.bridge = model.bridge
+        AppDelegate.status.attach(model)
+    }
 
     var body: some Scene {
         WindowGroup(id: "main") {

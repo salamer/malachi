@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "malachi-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1059,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "malachi-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "libc",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "malachi-testkit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "hex",
@@ -1087,7 +1087,6 @@ dependencies = [
  "rand",
  "rcgen",
  "rustls",
- "serde_yaml_ng",
  "sha1",
  "sha2",
  "tokio",

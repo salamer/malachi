@@ -6,7 +6,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private weak var model: AppModel?
     private var item: NSStatusItem?
     private var ticket: AnyCancellable?
-    private var actions: [MenuAction] = []
+    private var policyMenus: [ObjectIdentifier: String] = [:]
+    private var lastSymbol = ""
 
     func attach(_ model: AppModel) {
         self.model = model
@@ -16,21 +17,26 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             item.button?.imagePosition = .imageLeading
             let menu = NSMenu()
             menu.delegate = self
+            menu.autoenablesItems = false
             item.menu = menu
             self.item = item
         }
-        ticket = model.objectWillChange.sink { [weak self] _ in
+        ticket = model.$traffic.removeDuplicates().combineLatest(model.$running.removeDuplicates()).sink { [weak self] _ in
             Task { @MainActor in self?.refreshIcon() }
         }
         refreshIcon()
     }
 
-    nonisolated func menuWillOpen(_ menu: NSMenu) {
+    nonisolated func menuNeedsUpdate(_ menu: NSMenu) {
         MainActor.assumeIsolated {
-            self.actions.removeAll()
-            menu.removeAllItems()
             guard let model = self.model else { return }
-            self.fill(menu, model)
+            menu.removeAllItems()
+            if menu === self.item?.menu {
+                self.policyMenus.removeAll(keepingCapacity: true)
+                self.fill(menu, model)
+            } else if let name = self.policyMenus[ObjectIdentifier(menu)], let group = model.group(named: name) {
+                self.fillMembers(menu, group, model)
+            }
         }
     }
 
@@ -38,18 +44,29 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         guard let button = item?.button else { return }
         let running = model?.running ?? false
         let symbol = running ? "shield.lefthalf.filled" : "shield"
-        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Malachi") {
+        if symbol != lastSymbol, let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Malachi") {
+            lastSymbol = symbol
             image.isTemplate = true
             button.image = image
         }
         if running, let model {
-            button.title = " ↓\(shortRate(model.traffic.downloadSpeed)) ↑\(shortRate(model.traffic.uploadSpeed))"
-        } else {
+            let title = " ↓\(shortRate(model.traffic.downloadSpeed)) ↑\(shortRate(model.traffic.uploadSpeed))"
+            if button.title != title { button.title = title }
+        } else if !button.title.isEmpty {
             button.title = ""
         }
     }
 
     private func fill(_ menu: NSMenu, _ model: AppModel) {
+        let status = model.busy ? "正在处理…" : (model.running ? "运行中" : "已停止")
+        menu.addItem(label(model.profileName.isEmpty ? status : "\(status) · \(model.profileName)"))
+        let proxyEnabled = model.systemProxySupported && (model.running || model.systemProxy.enabled)
+        menu.addItem(command("系统代理", enabled: proxyEnabled && !model.busy, checked: model.systemProxy.enabled) {
+            model.setSystemProxy(!model.systemProxy.enabled)
+        })
+        if model.systemProxy == .restorePending {
+            menu.addItem(command("恢复系统代理") { model.setSystemProxy(false) })
+        }
         let modeItem = NSMenuItem(title: "出站模式（\(modeMenuTitle(model.mode))）", action: nil, keyEquivalent: "")
         let modeMenu = NSMenu(title: "出站模式")
         for mode in [OutboundMode.rule, .global, .direct] {
@@ -65,6 +82,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         })
 
         menu.addItem(.separator())
+        menu.addItem(command("策略与测速…", enabled: model.hasConfig) { [weak self] in self?.open(.policies, model) })
         let groups = orderedGroups(model)
         if groups.isEmpty {
             menu.addItem(label(model.hasConfig ? "没有策略组" : "尚未加载配置"))
@@ -76,6 +94,12 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
         menu.addItem(profileItem(model))
+        if model.managed != nil {
+            menu.addItem(command("检查托管配置更新…", enabled: !model.busy) { [weak self] in
+                self?.open(.profiles, model)
+                model.refreshManaged()
+            })
+        }
         menu.addItem(command("打开配置文件夹") {
             NSWorkspace.shared.open(model.configDirectory())
         })
@@ -85,21 +109,14 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
         menu.addItem(.separator())
         menu.addItem(connectionItem(model))
-        menu.addItem(command("复制终端代理命令") { self.copyProxyCommand(model) })
+        menu.addItem(command("复制终端代理命令", enabled: model.running) { [weak self] in self?.copyProxyCommand(model) })
         let allowLan = (model.running ? model.active : model.configured).allowLan
         menu.addItem(command("允许来自局域网的连接", enabled: model.hasConfig && !model.busy, checked: allowLan) {
             model.setAllowLan(!allowLan)
         })
-        let proxyEnabled = model.systemProxySupported && (model.running || model.systemProxy.enabled)
-        menu.addItem(command("设置为系统代理", enabled: proxyEnabled, checked: model.systemProxy.enabled) {
-            model.setSystemProxy(!model.systemProxy.enabled)
-        })
-        if model.systemProxy == .restorePending {
-            menu.addItem(command("恢复系统代理") { model.setSystemProxy(false) })
-        }
         menu.addItem(logLevelItem(model))
         menu.addItem(.separator())
-        menu.addItem(command("打开主窗口") { self.open(model.page, model) })
+        menu.addItem(command("打开主窗口") { [weak self] in self?.open(model.page, model) })
         menu.addItem(command("退出 Malachi") { NSApp.terminate(nil) })
     }
 
@@ -122,11 +139,25 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
     private func policyItem(_ group: GroupRow, _ model: AppModel) -> NSMenuItem {
         let item = NSMenuItem(title: group.name, action: nil, keyEquivalent: "")
-        item.attributedTitle = groupTitle(group)
+        item.attributedTitle = groupTitle(group, model)
         let submenu = NSMenu(title: group.name)
+        submenu.delegate = self
+        submenu.autoenablesItems = false
+        submenu.addItem(label("正在读取成员"))
+        policyMenus[ObjectIdentifier(submenu)] = group.name
+        item.submenu = submenu
+        return item
+    }
+
+    // Only materialize the submenu the pointer actually enters.
+    private func fillMembers(_ submenu: NSMenu, _ group: GroupRow, _ model: AppModel) {
+        submenu.addItem(command("查看策略路径…") { [weak self] in
+            model.focusedGroup = group.name
+            self?.open(.policies, model)
+        })
         let selectable = group.kind == "select"
         if selectable || group.kind == "url-test" || group.kind == "fallback" || group.kind == "load-balance" {
-            submenu.addItem(command(selectable ? "测速" : "重新测速", enabled: !model.testing && model.hasConfig) {
+            submenu.addItem(command(selectable ? "测速" : "重新测速", enabled: !model.testing && !model.busy && model.hasConfig) {
                 model.test(group.name)
             })
             submenu.addItem(.separator())
@@ -136,7 +167,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             submenu.addItem(label(group.memberCount == 0 ? "没有成员" : "正在读取成员"))
         } else if selectable {
             for name in names {
-                let node = command(name, checked: group.now == name) {
+                let node = command(name, enabled: !model.busy, checked: group.now == name) {
                     model.select(group: group.name, proxy: name)
                 }
                 node.attributedTitle = nodeTitle(name, model)
@@ -150,8 +181,6 @@ final class StatusMenu: NSObject, NSMenuDelegate {
                 submenu.addItem(node)
             }
         }
-        item.submenu = submenu
-        return item
     }
 
     private func logLevelItem(_ model: AppModel) -> NSMenuItem {
@@ -179,7 +208,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             })
         }
         submenu.addItem(.separator())
-        submenu.addItem(command("导入或订阅…") { self.open(.profiles, model) })
+        submenu.addItem(command("导入或订阅…") { [weak self] in self?.open(.profiles, model) })
         item.submenu = submenu
         return item
     }
@@ -187,17 +216,17 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private func connectionItem(_ model: AppModel) -> NSMenuItem {
         let item = NSMenuItem(title: "活动连接", action: nil, keyEquivalent: "")
         let submenu = NSMenu()
-        let rows = model.connections.filter(\.active).prefix(8)
+        let rows = model.connections.lazy.filter(\.active).prefix(8)
         if rows.isEmpty {
             submenu.addItem(label("没有活动连接"))
         }
         for connection in rows {
-            submenu.addItem(command("\(connection.destination)  ·  \(connection.leaf)") {
+            submenu.addItem(command("关闭  \(connection.destination)  ·  \(connection.leaf)") {
                 model.closeConnection(connection.id)
             })
         }
         submenu.addItem(.separator())
-        submenu.addItem(command("查看全部连接") { self.open(.connections, model) })
+        submenu.addItem(command("查看全部连接") { [weak self] in self?.open(.connections, model) })
         item.submenu = submenu
         return item
     }
@@ -210,8 +239,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         }
     }
 
-    private func groupTitle(_ group: GroupRow) -> NSAttributedString {
-        let current = group.kind == "load-balance" ? "负载均衡" : group.now
+    private func groupTitle(_ group: GroupRow, _ model: AppModel) -> NSAttributedString {
+        let current = group.kind == "load-balance" ? "负载均衡" : model.policyPath(group.name).dropFirst().joined(separator: " → ")
         let text = current.isEmpty ? group.name : "\(group.name)    \(current)"
         let attributed = NSMutableAttributedString(
             string: text,
@@ -232,7 +261,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private func nodeTitle(_ name: String, _ model: AppModel) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         paragraph.tabStops = [NSTextTab(textAlignment: .right, location: 240, options: [:])]
-        let proxy = model.proxies.first { $0.name == name }
+        let proxy = model.proxy(named: name)
         let delay: String
         let color: NSColor
         if let ms = proxy?.delayMs {
@@ -290,7 +319,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             parts.append("export https_proxy=http://127.0.0.1:\(http)")
         }
         if socks != 0 {
-            parts.append("export all_proxy=socks5://127.0.0.1:\(socks)")
+            parts.append("export all_proxy=socks5h://127.0.0.1:\(socks)")
         }
         guard !parts.isEmpty else {
             model.banner = "还没有可用的监听端口"
@@ -311,11 +340,11 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         _ title: String,
         enabled: Bool = true,
         checked: Bool = false,
-        _ run: @escaping () -> Void
+        _ run: @escaping @MainActor () -> Void
     ) -> NSMenuItem {
         let box = MenuAction(run)
-        actions.append(box)
         let item = NSMenuItem(title: title, action: #selector(MenuAction.call), keyEquivalent: "")
+        item.representedObject = box
         item.target = box
         item.isEnabled = enabled
         item.state = checked ? .on : .off
@@ -323,6 +352,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     }
 }
 
+@MainActor
 private final class MenuAction: NSObject {
     let run: @MainActor () -> Void
     init(_ run: @escaping @MainActor () -> Void) { self.run = run }

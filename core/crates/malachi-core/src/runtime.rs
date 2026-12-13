@@ -7,14 +7,16 @@ use parking_lot::Mutex;
 use subtle::ConstantTimeEq;
 
 use crate::addr::{Network, Target};
-use crate::config::{Config, GroupConfig, GroupKind, LbStrategy, Mode, ProxyConfig, bind_ip};
+use crate::config::{
+    Config, DnsFailure, GroupConfig, GroupKind, LbStrategy, Mode, ProxyConfig, bind_ip,
+};
 use crate::dns::{DnsEngine, DnsPlan};
+use crate::geoip::GeoIpCn;
 use crate::outbound::{
     AnyTlsPool, AnyTlsSettings, Conn, DirectUdp, SocksUdp, SsMethod, SsUdp, TrojanUdp,
     UdpTransport, VlessUdp, connect_direct_tcp, connect_http, connect_socks_tcp, connect_ss_tcp,
     connect_trojan_tcp, connect_vless_tcp, prepare_ss_key,
 };
-use crate::geoip::GeoIpCn;
 use crate::rules::{MatchResult, Meta, Rule};
 use crate::snapshot::{GroupSnap, ProxySnap, RuleSnap};
 use crate::{Result, bail};
@@ -25,7 +27,7 @@ pub struct Runtime {
     pub groups: HashMap<String, GroupRt>,
     pub group_order: Vec<String>,
     pub rules: Vec<Rule>,
-    pub rule_sets: HashMap<String, Vec<Rule>>,
+    pub rule_sets: crate::rule_index::RuleSets,
     pub geoip_cn: GeoIpCn,
     pub bypass: Vec<String>,
     pub bind: IpAddr,
@@ -36,6 +38,8 @@ pub struct Runtime {
     pub lan_allowed: Vec<ipnet::IpNet>,
     pub dns: DnsPlan,
     pub config_mode: Mode,
+    pub probe_url: String,
+    dns_failure: DnsFailure,
     pub log_level: crate::config::LogLevel,
     pub auth: Vec<(String, String)>,
     pub ipv6: bool,
@@ -156,10 +160,7 @@ impl Runtime {
         let mut proxy_order = Vec::new();
         for proxy in &config.proxies {
             proxy_order.push(proxy.name().to_string());
-            proxies.insert(
-                proxy.name().to_string(),
-                leaf_from(proxy, config.ipv6, &config.host_aliases, config.host_for_proxy)?,
-            );
+            proxies.insert(proxy.name().to_string(), leaf_from(proxy, config)?);
         }
         let mut groups = HashMap::new();
         let mut group_order = Vec::new();
@@ -174,7 +175,7 @@ impl Runtime {
                 name: "GLOBAL".into(),
                 kind: GroupKind::Select,
                 proxies: members,
-                url: "http://www.gstatic.com/generate_204".into(),
+                url: config.probe_url.clone(),
                 interval: std::time::Duration::from_secs(300),
                 timeout: std::time::Duration::from_secs(5),
                 tolerance: 50,
@@ -203,6 +204,8 @@ impl Runtime {
             lan_allowed: config.lan_allowed.clone(),
             dns: DnsPlan::from_config(&config.dns, &config.hosts)?,
             config_mode: config.mode,
+            probe_url: config.probe_url.clone(),
+            dns_failure: config.dns_failure,
             log_level: config.log_level,
             auth: config.authentication.clone(),
             ipv6: config.ipv6,
@@ -323,18 +326,21 @@ fn group_rt(group: &GroupConfig, saved: &HashMap<String, String>) -> GroupRt {
     }
 }
 
-fn leaf_from(
-    proxy: &ProxyConfig,
-    ipv6: bool,
-    aliases: &HashMap<String, String>,
-    rewrite: bool,
-) -> Result<Leaf> {
-    let server_of = |server: &str| -> String {
-        if rewrite {
-            rewrite_proxy_host(server, aliases)
-        } else {
-            server.to_string()
+fn leaf_from(proxy: &ProxyConfig, config: &Config) -> Result<Leaf> {
+    let ipv6 = config.ipv6;
+    let server_of = |server: &str| -> Result<String> {
+        if config.host_for_proxy {
+            let host = rewrite_proxy_host(server, &config.host_aliases)?;
+            if let Some(ips) = config.hosts.get(&host) {
+                return ips
+                    .iter()
+                    .find(|ip| ipv6 || ip.is_ipv4())
+                    .map(ToString::to_string)
+                    .ok_or_else(|| crate::Error::new("节点的 Host 映射没有可用地址"));
+            }
+            return Ok(host);
         }
+        Ok(server.to_owned())
     };
     match proxy {
         ProxyConfig::Shadowsocks {
@@ -347,7 +353,7 @@ fn leaf_from(
         } => {
             let method = SsMethod::parse(cipher)?;
             let key = prepare_ss_key(method, password)?;
-            let server = server_of(server);
+            let server = server_of(server)?;
             Ok(Leaf::Shadowsocks {
                 server,
                 port: *port,
@@ -364,14 +370,15 @@ fn leaf_from(
             udp,
             ..
         } => {
-            let server = server_of(server);
+            let original = server;
+            let server = server_of(server)?;
             Ok(Leaf::Trojan {
-            server: server.clone(),
-            port: *port,
-            password: password.clone(),
-            tls: finish_tls(tls, &server),
-            udp: *udp,
-        })
+                server: server.clone(),
+                port: *port,
+                password: password.clone(),
+                tls: finish_tls(tls, original),
+                udp: *udp,
+            })
         }
         ProxyConfig::Vless {
             server,
@@ -381,14 +388,15 @@ fn leaf_from(
             udp,
             ..
         } => {
-            let server = server_of(server);
+            let original = server;
+            let server = server_of(server)?;
             Ok(Leaf::Vless {
-            server: server.clone(),
-            port: *port,
-            uuid: uuid.clone(),
-            tls: finish_tls(tls, &server),
-            udp: *udp,
-        })
+                server: server.clone(),
+                port: *port,
+                uuid: uuid.clone(),
+                tls: finish_tls(tls, original),
+                udp: *udp,
+            })
         }
         ProxyConfig::AnyTls {
             server,
@@ -401,8 +409,9 @@ fn leaf_from(
             min_idle,
             ..
         } => {
-            let server = server_of(server);
-            let tls = finish_tls(tls, &server);
+            let original = server;
+            let server = server_of(server)?;
+            let tls = finish_tls(tls, original);
             let pool = AnyTlsPool::new(AnyTlsSettings {
                 server: server.clone(),
                 port: *port,
@@ -430,14 +439,15 @@ fn leaf_from(
             tls,
             ..
         } => {
-            let server = server_of(server);
+            let original = server;
+            let server = server_of(server)?;
             Ok(Leaf::Http {
-            server: server.clone(),
-            port: *port,
-            username: username.clone(),
-            password: password.clone(),
-            tls: finish_tls(tls, &server),
-        })
+                server: server.clone(),
+                port: *port,
+                username: username.clone(),
+                password: password.clone(),
+                tls: finish_tls(tls, original),
+            })
         }
         ProxyConfig::Socks {
             server,
@@ -448,40 +458,42 @@ fn leaf_from(
             udp,
             ..
         } => {
-            let server = server_of(server);
+            let original = server;
+            let server = server_of(server)?;
             Ok(Leaf::Socks {
-            server: server.clone(),
-            port: *port,
-            username: username.clone(),
-            password: password.clone(),
-            tls: finish_tls(tls, &server),
-            udp: *udp,
-        })
+                server: server.clone(),
+                port: *port,
+                username: username.clone(),
+                password: password.clone(),
+                tls: finish_tls(tls, original),
+                udp: *udp,
+            })
         }
     }
 }
 
-fn rewrite_proxy_host(server: &str, aliases: &HashMap<String, String>) -> String {
+fn rewrite_proxy_host(server: &str, aliases: &HashMap<String, String>) -> Result<String> {
     let mut current = server.trim_end_matches('.').to_ascii_lowercase();
     let mut seen = HashSet::new();
     for _ in 0..8 {
         if !seen.insert(current.clone()) {
-            break;
+            bail!("节点 Host 映射存在循环");
         }
         let Some(next) = aliases.get(&current) else {
-            break;
+            return Ok(current);
         };
         current = next.trim_end_matches('.').to_ascii_lowercase();
     }
-    current
+    if aliases.contains_key(&current) {
+        bail!("节点 Host 映射超过 8 层");
+    }
+    Ok(current)
 }
 
 fn finish_tls(tls: &crate::config::TlsOptions, server: &str) -> crate::config::TlsOptions {
     let mut tls = tls.clone();
-    if tls.sni.is_empty() {
-        if server.parse::<IpAddr>().is_err() {
-            tls.sni = server.to_string();
-        }
+    if tls.sni.is_empty() && server.parse::<IpAddr>().is_err() {
+        tls.sni = server.to_string();
     }
     tls
 }
@@ -491,48 +503,79 @@ pub async fn choose<'a>(
     dns: &DnsEngine,
     mode: Mode,
     meta: &Meta,
-) -> Decision<'a> {
-    if mode == Mode::Direct {
-        return Decision {
-            policy: "DIRECT",
-            rule: "模式 direct",
-            unmatched: false,
+) -> Result<Decision<'a>> {
+    if mode != Mode::Rule {
+        let (policy, rule) = if mode == Mode::Direct {
+            ("DIRECT", "模式 direct")
+        } else {
+            ("GLOBAL", "模式 global")
         };
-    }
-    if mode == Mode::Global {
-        return Decision {
-            policy: "GLOBAL",
-            rule: "模式 global",
+        return Ok(Decision {
+            policy,
+            rule,
             unmatched: false,
-        };
+        });
     }
     let mut resolved = Vec::new();
     let mut looked_up = false;
-    let host = meta
-        .target
-        .host_display()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let owned;
+    let host = match &meta.target.host {
+        crate::addr::Host::Domain(s) if !s.bytes().any(|b| b.is_ascii_uppercase()) => {
+            s.trim_end_matches('.')
+        }
+        _ => {
+            owned = meta
+                .target
+                .host_display()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            &owned
+        }
+    };
     for rule in &runtime.rules {
-        let mut matched = rule.decide(meta, &host, &resolved, &runtime.rule_sets, &runtime.geoip_cn);
+        let decide =
+            |ips: &[IpAddr]| rule.decide(meta, host, ips, &runtime.rule_sets, &runtime.geoip_cn);
+        let mut matched = decide(&resolved);
         if matched == MatchResult::NeedResolve && !looked_up {
             looked_up = true;
-            resolved = dns.lookup(&host, runtime.ipv6).await.unwrap_or_default();
-            matched = rule.decide(meta, &host, &resolved, &runtime.rule_sets, &runtime.geoip_cn);
+            match dns.lookup(host, runtime.ipv6).await {
+                Ok(ips) => {
+                    resolved = ips;
+                    matched = decide(&resolved);
+                }
+                Err(err) => match runtime.dns_failure {
+                    DnsFailure::Continue => continue,
+                    DnsFailure::Reject => return Err(err.as_kind(crate::ErrorKind::Network)),
+                    DnsFailure::Final => {
+                        if let Some(last) = runtime
+                            .rules
+                            .last()
+                            .filter(|r| matches!(r.kind, crate::rules::RuleKind::Match))
+                        {
+                            return Ok(Decision {
+                                policy: last.target(),
+                                rule: "FINAL,dns-failed",
+                                unmatched: false,
+                            });
+                        }
+                        return Err(err.as_kind(crate::ErrorKind::Network));
+                    }
+                },
+            }
         }
         if matched == MatchResult::Hit {
-            return Decision {
+            return Ok(Decision {
                 policy: rule.target(),
                 rule: rule.text(),
                 unmatched: false,
-            };
+            });
         }
     }
-    Decision {
+    Ok(Decision {
         policy: "DIRECT",
         rule: "未命中",
         unmatched: true,
-    }
+    })
 }
 
 pub const MAX_ROUTE_ATTEMPTS: usize = 8;
@@ -575,14 +618,15 @@ impl RoutePlan<'_> {
             Some(group) if self.network != Network::Udp || !group.config.disable_udp => {
                 self.push_group(group);
             }
-            None if self.network == Network::Tcp
-                || matches!(name, "DIRECT" | "REJECT")
-                || self.runtime.proxies.get(name).is_some_and(Leaf::udp) =>
-            {
-                if !self
-                    .routes
-                    .iter()
-                    .any(|route| route.last() == self.path.last())
+            None => {
+                let supported = self.network == Network::Tcp
+                    || matches!(name, "DIRECT" | "REJECT")
+                    || self.runtime.proxies.get(name).is_some_and(Leaf::udp);
+                if supported
+                    && !self
+                        .routes
+                        .iter()
+                        .any(|route| route.last() == self.path.last())
                 {
                     self.routes.push(self.path.clone());
                 }
