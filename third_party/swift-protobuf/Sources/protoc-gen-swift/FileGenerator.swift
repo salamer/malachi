@@ -120,7 +120,9 @@ class FileGenerator {
                 """
                 #if canImport(FoundationEssentials)
                 \(importSnippet) FoundationEssentials
-                #else
+                #endif
+                // This SDK can import FoundationEssentials without Data or String.Encoding.
+                #if canImport(Darwin) || !canImport(FoundationEssentials)
                 \(importSnippet) Foundation
                 #endif
                 """

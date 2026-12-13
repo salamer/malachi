@@ -25,7 +25,9 @@
 
 #if canImport(FoundationEssentials)
 import FoundationEssentials
-#else
+#endif
+// This SDK can import FoundationEssentials without Data or String.Encoding.
+#if canImport(Darwin) || !canImport(FoundationEssentials)
 import Foundation
 #endif
 // 'import SwiftProtobuf' suppressed, this proto file is meant to be bundled in the runtime.

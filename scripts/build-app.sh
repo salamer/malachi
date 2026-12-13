@@ -6,6 +6,7 @@ if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 ]]; then
   exit 1
 fi
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
+SWIFTC="$(xcrun --find swiftc)"
 export MACOSX_DEPLOYMENT_TARGET=14.0
 mkdir -p "$ROOT/dist"
 STAGE="$(mktemp -d "$ROOT/dist/.build.XXXXXXXX")"
@@ -37,7 +38,14 @@ for example in config.yaml config.full.yaml config.surge.conf managed.surge.conf
 done
 cp "$ROOT/third_party/swift-protobuf/Sources/SwiftProtobuf/PrivacyInfo.xcprivacy" "$RES/"
 cp "$ROOT/third_party/swift-protobuf/LICENSE.txt" "$RES/SwiftProtobuf-LICENSE.txt"
-swiftc -parse-as-library -O -target arm64-apple-macosx14.0 -sdk "$SDK" \
+# Command Line Tools ship Swift but not SwiftUI's macro plugin. That plugin is in Xcode.
+SWIFTUI_PLUGINS="/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
+PLUGIN_ARGS=()
+if [[ -e "$SWIFTUI_PLUGINS/libSwiftUIMacros.dylib" ]]; then
+  PLUGIN_ARGS=(-plugin-path "$SWIFTUI_PLUGINS")
+fi
+"$SWIFTC" -parse-as-library -O -target arm64-apple-macosx14.0 -sdk "$SDK" \
+  "${PLUGIN_ARGS[@]}" \
   -module-name Malachi -I "$SWIFT_OUT" -I "$ROOT/core/crates/malachi-ffi/include" \
   "$ROOT/app/Sources/Malachi/"*.swift "$ROOT/app/Sources/Malachi/Generated/"*.swift \
   "$SWIFT_OUT/SwiftProtobuf.o" "$LIB" -framework SwiftUI -framework Charts \

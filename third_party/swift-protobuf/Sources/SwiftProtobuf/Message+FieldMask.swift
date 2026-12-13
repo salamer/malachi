@@ -39,7 +39,9 @@ extension Google_Protobuf_FieldMask {
 
 #if canImport(FoundationEssentials)
 import FoundationEssentials
-#else
+#endif
+// This SDK can import FoundationEssentials without Data or String.Encoding.
+#if canImport(Darwin) || !canImport(FoundationEssentials)
 import Foundation
 #endif
 
